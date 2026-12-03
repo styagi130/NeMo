@@ -1,5 +1,5 @@
 #!/bin/bash
-# Retained C256 optimizations on one H100 with vLLM/vLLM-Omni 0.26.0.
+# Retained C256 optimizations ported to vLLM/vLLM-Omni 0.32.0.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -22,6 +22,7 @@ import ast
 import hashlib
 import importlib.metadata
 import importlib.util
+import math
 import os
 import unittest
 from contextlib import contextmanager, nullcontext
@@ -71,10 +72,39 @@ def runtime(source):
     events, created = [], []
     state = SimpleNamespace(fail_copy=False, fail_wait=False)
 
+    class Size(tuple):
+        def numel(self):
+            return math.prod(self)
+
     class Tensor:
         def __init__(self, value, device='cuda'):
             self.value = value
             self.device = SimpleNamespace(type=device)
+            self.is_cuda = device == 'cuda'
+            self.dtype = 'float32'
+            self.layout = 'strided'
+            self.shape = Size((len(value),)) if isinstance(value, tuple) else Size(())
+
+        def is_contiguous(self):
+            return True
+
+        def numel(self):
+            return self.shape.numel()
+
+        def element_size(self):
+            return 4
+
+        def reshape(self, size):
+            assert size == -1
+            return Tensor(self.value if isinstance(self.value, tuple) else (self.value,), self.device.type)
+
+        def view(self, shape):
+            value = self.value[0] if not shape else self.value
+            return Tensor(value, self.device.type)
+
+        def record_stream(self, stream):
+            assert stream is copy_stream
+            events.append(('record_stream',))
 
         def detach(self):
             events.append(('detach', self.device.type))
@@ -92,8 +122,9 @@ def runtime(source):
             return self
 
         def __getitem__(self, key):
-            assert key == slice(None, 0)
-            return Tensor((), self.device.type)
+            assert isinstance(key, slice)
+            values = self.value if isinstance(self.value, tuple) else (self.value,)
+            return Tensor(values[key], self.device.type)
 
     class Event:
         def __init__(self, **kwargs):
@@ -133,8 +164,15 @@ def runtime(source):
         events.append(('empty_like', pin_memory))
         return Tensor(None, device)
 
+    def cat(values):
+        events.append(('cat', len(values)))
+        return Tensor(tuple(item for value in values for item in value.value))
+
     torch = SimpleNamespace(
         Tensor=Tensor,
+        Size=Size,
+        strided='strided',
+        cat=cat,
         empty_like=empty_like,
         cuda=SimpleNamespace(Event=Event, Stream=Stream, current_stream=lambda: source_stream, stream=stream),
     )
@@ -142,6 +180,7 @@ def runtime(source):
     names = {
         '_clone_cuda_tensor_payload',
         '_copy_tensor_payload_to_cpu',
+        '_PackedTensorPayload',
         '_AsyncCPUPayloadSnapshot',
         '_snapshot_tensor_payload_to_cpu_async',
         '_OmniOutputTensorSnapshot',
@@ -193,6 +232,9 @@ class SnapshotEventTests(unittest.TestCase):
             self.assertEqual(created[0].kwargs, {'blocking': True} if blocking else {})
             self.assertEqual(len(snapshot._cuda_sources), 1)
             self.assertIsNot(snapshot._cuda_sources[0], original)
+            self.assertEqual(snapshot.payload[0].value, original.value)
+            self.assertEqual(snapshot.payload[0].device.type, 'cpu')
+            self.assertEqual(events.count(('record_stream',)), 1)
             self.assertFalse(snapshot._waited)
             self.assertNotIn(('synchronize',), events)
             snapshot.wait()

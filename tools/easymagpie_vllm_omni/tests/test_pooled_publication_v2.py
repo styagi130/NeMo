@@ -56,6 +56,15 @@ class Controller:
         )
         self.adapter.cleanup = self.cleanup
 
+    def sender_task_active(self, task):
+        return True
+
+    def discard_send(self, task):
+        pass
+
+    def acknowledge_send(self, task):
+        pass  # These transport-only fixtures do not create Omni sender tokens.
+
     def cleanup(self, internal, rid):
         if self.fail_cleanup:
             self.fail_cleanup = False

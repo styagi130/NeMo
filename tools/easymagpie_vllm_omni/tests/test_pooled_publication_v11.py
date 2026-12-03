@@ -38,6 +38,11 @@ def make_adapter(stage):
     a._pending_streaming_prefills = {}
     a._pending_save_reqs = deque()
     a._save_cond = threading.Condition()
+    a._sender_state_lock = threading.Lock()
+    a._sender_tokens = {}
+    a._segment_generation = defaultdict(int)
+    a._adaptive_states = {}
+    a._processor_accepts_step_tokens = {}
     a._confirmed_num_computed_tokens = lambda req: 0
     a.cleanup = lambda internal, external=None: a.cleanup_sender(external or internal)
     a._active_window = False

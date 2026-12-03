@@ -36,7 +36,7 @@ from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapt
 class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
     """Preserve per-chunk limits, metadata and exact async resume accounting.
 
-    vLLM-Omni 0.26 handles segment stops, but still discards only one outstanding
+    vLLM-Omni 0.32 handles segment stops, but still discards only one outstanding
     token on resume. Keep that correction and EasyMagpie session metadata here.
     """
 
@@ -168,7 +168,7 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
                 else:
                     running_decode = True
         admission_space = len(self.running) + self.num_waiting_for_streaming_input < self.max_num_running_reqs
-        waiting_prefill = admission_space and bool(self.waiting or self.skipped_waiting) and not parent_defer
+        waiting_prefill = admission_space and bool(self.waiting or self.kv_holding_waiting) and not parent_defer
         fence = getattr(self, "admission_decode_fence", None)
         fence_decode = fence.select(self, has_work, waiting_prefill) if fence is not None else False
         if running_decode and (self.phase_admission_force_decode or fence_decode):
@@ -254,28 +254,6 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
             policy.close()
         return result
 
-    def add_request(self, request: Request) -> None:
-        existing = self.requests.get(request.request_id)
-        if (
-            self.vllm_config.model_config.stage_id == 0
-            and existing is not None
-            and existing.resumable
-            and existing.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-            and not request.resumable
-            and not request.abort_immediately
-        ):
-            # Unlike cancellation, a late input sentinel must flush the codec
-            # tail even though no further model output will drive save_async.
-            self.finish_requests(existing.request_id, RequestStatus.FINISHED_STOPPED)
-            if self.chunk_transfer_adapter is not None:
-                # Pending sender tasks still reference the resumable segment.
-                # Only this final callback may flush and release its codec state.
-                terminal = copy(existing)
-                terminal.resumable = False
-                self.chunk_transfer_adapter.save_async(multimodal_output=None, request=terminal)
-            return
-        super().add_request(request)
-
     def _handle_stopped_request(self, request: Request) -> bool:
         # The input engine queues ``None`` after the final StreamingInput but
         # leaves the existing session's ``resumable`` flag set. Clear it before
@@ -317,8 +295,14 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
 
 
 def _send_talker_chunk(adapter: OmniChunkTransferAdapter, task: dict):
+    if 'request' not in task:
+        return OmniChunkTransferAdapter._send_single_request(adapter, task)
     previous = getattr(adapter, "_easymagpie_send_finish", None)
     adapter._easymagpie_send_finish = (task["is_finished"], task["is_segment_finished"])
+    if 'codec_information' in task:
+        snapshot = copy(task['request'])
+        snapshot.additional_information = task['codec_information']
+        task = {**task, 'request': snapshot}
     try:
         return OmniChunkTransferAdapter._send_single_request(adapter, task)
     finally:
@@ -365,8 +349,12 @@ def _without_consumed_codec_audio(info):
     return {**info, "codes": {key: value for key, value in codes.items() if key != "audio"}}
 
 
-def _poll_native_codec_chunk_unlocked(adapter: OmniChunkTransferAdapter, request: Request) -> bool:
+def _poll_native_codec_chunk_unlocked(adapter: OmniChunkTransferAdapter, entry) -> bool:
     """Receive a chunk without resetting the vLLM state-cache position."""
+    request = entry.request
+    # A cancelled or reused request id must never regain codec state.
+    if adapter._registered_load_entries.get(request.request_id) is not entry:
+        return True
     old_num_computed_tokens = request.num_computed_tokens
     old_additional_information = request.additional_information
     # Async-chunk prewarm may install one unscheduled placeholder before the
@@ -378,7 +366,7 @@ def _poll_native_codec_chunk_unlocked(adapter: OmniChunkTransferAdapter, request
     # consumed audio so a control-only boundary cannot inherit and replay it.
     poll_information = _without_consumed_codec_audio(old_additional_information)
     request.additional_information = poll_information
-    received = OmniChunkTransferAdapter._poll_single_request(adapter, request)
+    received = OmniChunkTransferAdapter._poll_single_request(adapter, entry)
     if received:
         frames = _codec_payload_frames(request.additional_information, adapter._easymagpie_num_quantizers)
         # Empty terminal controls must wake the request for zero-token completion.
@@ -411,10 +399,10 @@ def _poll_native_codec_chunk_unlocked(adapter: OmniChunkTransferAdapter, request
     return dialogue_boundary
 
 
-def _poll_native_codec_chunk(adapter: OmniChunkTransferAdapter, request: Request) -> bool:
+def _poll_native_codec_chunk(adapter: OmniChunkTransferAdapter, entry) -> bool:
     """Publish connector readiness only after the request payload is coherent."""
     with adapter._easymagpie_chunk_lock:
-        return _poll_native_codec_chunk_unlocked(adapter, request)
+        return _poll_native_codec_chunk_unlocked(adapter, entry)
 
 
 def _codec_segment_resets_state(request: Request) -> bool:
@@ -439,7 +427,11 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
         num_quantizers = int(getattr(config, "num_stacked_codebooks", 0))
         if num_quantizers <= 0:
             raise ValueError("native EasyMagpie codec config has no stacked codebooks")
-        adapter._easymagpie_chunk_lock = threading.Lock()
+        # Use one reentrant lock for upstream receiver ownership and codec state.
+        # Polls are nonblocking local connector reads; scheduling and cleanup
+        # cannot observe a partially appended codec prompt.
+        adapter._receiver_state_lock = threading.RLock()
+        adapter._easymagpie_chunk_lock = adapter._receiver_state_lock
         adapter._easymagpie_num_quantizers = num_quantizers
         adapter._poll_single_request = MethodType(_poll_native_codec_chunk, adapter)
         self._easymagpie_reset_on_update: set[str] = set()
@@ -515,11 +507,12 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
         waiting_for_input = session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
         if session in self.waiting:
             self.waiting.remove_requests((session,))
-        if session in self.skipped_waiting:
-            self.skipped_waiting.remove_requests((session,))
+        if session in self.kv_holding_waiting:
+            self.kv_holding_waiting.remove_requests((session,))
         if waiting_for_input:
             self.num_waiting_for_streaming_input -= 1
 
+        self.deferred_waiting.discard(session)
         session.status = RequestStatus.RUNNING
         if session not in self.running:
             self.running.append(session)
@@ -551,12 +544,12 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
             return super().schedule(*args, **kwargs)
 
 
-def _poll_fenced_codec_chunk(adapter, request):
+def _poll_fenced_codec_chunk(adapter, entry):
     """Do not materialize later chunk or terminal metadata during a live step."""
     with adapter._easymagpie_chunk_lock:
-        if request.num_in_flight_tokens > 0:
+        if entry.request.num_in_flight_tokens > 0:
             return False
-        return _poll_native_codec_chunk_unlocked(adapter, request)
+        return _poll_native_codec_chunk_unlocked(adapter, entry)
 
 
 def _process_fenced_codec_chunks(adapter, waiting_queue, running_queue, scheduler_requests=None):

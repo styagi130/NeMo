@@ -12,7 +12,8 @@ import numpy as np
 from easymagpie_vllm_omni import eager_admission as eager
 from vllm import SamplingParams
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
-from vllm_omni.entrypoints.async_omni import AsyncOmni, OutputMessage
+from vllm_omni.engine.messages import OutputMessage
+from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import api_server
 from vllm_omni.entrypoints.openai import serving_speech as speech
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
@@ -28,20 +29,26 @@ SCOPE = {
 
 
 class FakeEngine:
-    add_request_async = AsyncOmniEngine.add_request_async
-    abort_async = AsyncOmniEngine.abort_async
+    async def add_request_async(self, **kwargs):
+        self.add_request(**kwargs)
+
+    async def abort_async(self, request_ids, timeout=None):
+        self.abort(request_ids)
+
     num_stages = 2
     stage_clients = []
     _running_counter = None
 
     def __init__(self, mode='ready'):
         self.mode, self.added, self.aborted = mode, [], []
+        self.admitted = asyncio.Event()
 
     def is_alive(self):
         return True
 
     def add_request(self, **kwargs):
         self.added.append(kwargs)
+        self.admitted.set()
         if self.mode == 'error':
             raise ValueError('controlled admission error')
         if self.mode == 'ready':
@@ -85,12 +92,30 @@ def make_client(mode='ready'):
 
     client._process_single_result = output
     client.prom_metrics = NS(
-        request_failed=lambda: None, set_running=lambda value: None, set_waiting=lambda value: None
+        inc_requests_failed=lambda reason: None,
+        request_failed=lambda: None,
+        set_running=lambda value: None,
+        set_waiting=lambda value: None,
     )
     return client
 
 
-class Adapter:
+from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter
+
+
+class Adapter(ARTTSAdapter):
+    def __init__(self):
+        pass
+
+    native_speed_control = False
+    validates_generation = False
+
+    def normalize(self, request):
+        pass
+
+    def apply_sampling_overrides(self, sampling, request, prompt=None, request_id=None):
+        return sampling
+
     def validate(self, request):
         return None
 
@@ -100,6 +125,8 @@ class Adapter:
 
 def make_serving(client):
     server = object.__new__(speech.OmniOpenAIServingSpeech)
+    server.uploaded_speakers = {}
+    server._adapter = None
     server.engine_client = client
     server.model_config = NS(async_chunk=True)
     server._tts_model_type = 'easymagpie'
@@ -143,6 +170,10 @@ def app_for(server, *, before_body=None, send_hook=None):
 
     async def app(scope, receive, outgoing):
         response = await server.create_speech(request())
+        if not callable(response):
+            # Upstream 0.32 converts pre-header cancellation to ErrorResponse.
+            assert response.error.message == 'Client disconnected'
+            return
         if before_body:
             await before_body(response)
         await response(scope, receive, outgoing)
@@ -164,12 +195,13 @@ async def suite():
         server = make_serving(client)
 
         async def before(response):
-            assert not client.engine.added and not client.request_states
-            observations.append('lazy')
+            assert len(client.engine.added) == 1 and len(client.request_states) == 1
+            assert client.observed_outputs == [1]
+            observations.append('primed')
 
         app, sent, send = app_for(server, before_body=before)
         await app(SCOPE, no_receive, send)  # no middleware owner: original behavior
-        assert observations == ['lazy'] and sent == [b'\x01', b'\x02', b'\x03']
+        assert observations == ['primed'] and sent == [b'\x01', b'\x02', b'\x03']
         assert len(client.engine.added) == 1 and not client.engine.aborted and not client.request_states
 
     await check_case(control_lazy)
@@ -227,7 +259,7 @@ async def suite():
     await check_case(eager_all_terminal)
 
     async def cancel_before_body():
-        client = make_client('held')
+        client = make_client()
         prepared = asyncio.Event()
 
         async def before(response):
@@ -258,7 +290,8 @@ async def suite():
 
         app, sent, send = app_for(make_serving(client), send_hook=send_hook)
         task = asyncio.create_task(eager.EagerAdmissionMiddleware(app)(SCOPE, no_receive, send))
-        await headers.wait()
+        await client.engine.admitted.wait()
+        assert not headers.is_set()  # 0.32 sends format headers after priming audio.
         rid = client.engine.added[0]['request_id']
         task.cancel()
         try:
@@ -309,14 +342,14 @@ async def suite():
 
     async def admission_error():
         client = make_client('error')
-        app, sent, send = app_for(make_serving(client))
-        try:
-            await eager.EagerAdmissionMiddleware(app)(SCOPE, no_receive, send)
-        except ValueError as exc:
-            assert str(exc) == 'controlled admission error'
-        else:
-            raise AssertionError('original admission exception swallowed')
-        assert not sent and not client.request_states
+        server = make_serving(client)
+
+        async def app(scope, receive, send):
+            response = await server.create_speech(request())
+            assert response.error.message == 'controlled admission error'
+
+        await eager.EagerAdmissionMiddleware(app)(SCOPE, no_receive, None)
+        assert not client.request_states
         assert client.engine.aborted == [client.engine.added[0]['request_id']]
 
     await check_case(admission_error)
@@ -336,7 +369,8 @@ async def suite():
 
                 app, sent, send = app_for(server, before_body=before)
                 tasks.append((asyncio.create_task(eager.EagerAdmissionMiddleware(app)(SCOPE, no_receive, send)), sent))
-                await entered[index].wait()
+                while len(client.engine.added) <= index:
+                    await asyncio.sleep(0)
             left, right = [r['request_id'] for r in client.engine.added]
             assert left != right and all(r.startswith('speech-same-external-id') for r in (left, right))
             tasks[0][0].cancel()
@@ -368,7 +402,8 @@ async def suite():
 
         app, sent, send = app_for(make_serving(client), before_body=before)
         task = asyncio.create_task(eager.EagerAdmissionMiddleware(app)(SCOPE, no_receive, send))
-        await prepared.wait()
+        while eager.eager_admission_status()['counts'].get('active', 0) == 0:
+            await asyncio.sleep(0)
         task.cancel()
         try:
             await task
@@ -379,13 +414,21 @@ async def suite():
     await check_case(paused_cancel)
 
     async def asgi_disconnect_scope():
-        client = make_client('held')
+        client = make_client()
         scope = dict(SCOPE, asgi={'version': '3.0', 'spec_version': '2.0'})
 
+        headers = asyncio.Event()
+
         async def receive():
+            await headers.wait()
             return {'type': 'http.disconnect'}
 
-        app, sent, send = app_for(make_serving(client))
+        async def blocked_headers(message):
+            if message['type'] == 'http.response.start':
+                headers.set()
+                await asyncio.Future()
+
+        app, sent, send = app_for(make_serving(client), send_hook=blocked_headers)
         await eager.EagerAdmissionMiddleware(app)(scope, receive, send)
         assert not sent and not client.request_states
         assert client.engine.aborted == [client.engine.added[0]['request_id']]
@@ -413,7 +456,7 @@ def test_actual_async_generator_and_asgi_lifetimes(monkeypatch):
         # Exercise the pinned upstream app factory, not a fake app.add_middleware.
         from argparse import Namespace
 
-        from vllm.entrypoints.openai.cli_args import make_arg_parser
+        from vllm.entrypoints.launchers.cli_args import make_arg_parser
         from vllm.utils.argparse_utils import FlexibleArgumentParser
         from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
 

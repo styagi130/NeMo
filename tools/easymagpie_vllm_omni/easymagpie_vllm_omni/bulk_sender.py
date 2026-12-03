@@ -169,20 +169,42 @@ class BulkSender:
                     self._flush()
                     self._scope_owner = None
 
-    def save_async(self, multimodal_output=None, request=None, is_segment_finished=False):
+    def save_async(
+        self,
+        multimodal_output=None,
+        request=None,
+        is_segment_finished=False,
+        new_token_ids=None,
+        confirmed_num_computed_tokens=None,
+        segment_generation=None,
+        force_request_finished=False,
+    ):
         with self._lock:
-            confirmed = self.adapter._confirmed_num_computed_tokens(request)
-            rid = request.external_req_id
-            if confirmed < self.adapter.requests_num_chunks_sent.get(rid, 0):
+            # Keep Omni's admission, generation and terminal fences. The native
+            # accumulator reads request identity and captured metadata only;
+            # it never reads the mutable output-token list.
+            task = self.adapter._admit_save(
+                multimodal_output,
+                request,
+                is_segment_finished,
+                new_token_ids,
+                confirmed_num_computed_tokens,
+                segment_generation,
+                force_request_finished,
+                snapshot=False,
+            )
+            if task is None:
                 return
-            self.adapter.requests_num_chunks_sent[rid] = confirmed
-            task = {
-                'request': request,
-                'multimodal_output': multimodal_output,
-                'is_finished': request.is_finished() and not request.resumable,
-                'is_segment_finished': is_segment_finished,
-                'enqueue_ns': time.monotonic_ns(),
+            info = deserialize_additional_information(getattr(request, 'additional_information', None))
+            task['codec_information'] = {
+                'text_prefill_num': info.get('text_prefill_num', 0),
+                'reset_codec_on_segment': info.get('reset_codec_on_segment', False),
             }
+            task['enqueue_ns'] = time.monotonic_ns()
+            # Bulk publication can outlive this queue item (deadline batching).
+            # Hold sender ownership until its terminal or cancellation is drained.
+            with self.adapter._sender_state_lock:
+                task['sender_token'].in_flight = True
             if self._scope_owner == threading.get_ident():
                 self._pending.append(task)
                 if len(self._pending) >= self.max_tasks:
@@ -247,7 +269,9 @@ class BulkSender:
         if not self.free:
             raise RuntimeError('bulk sender slot capacity exhausted')
         base = stage_processors._resolve_speech_delay(self.adapter)
-        info = deserialize_additional_information(getattr(request, 'additional_information', None))
+        info = task.get('codec_information')
+        if info is None:
+            info = deserialize_additional_information(getattr(request, 'additional_information', None))
         prefill = int(info.get('text_prefill_num', 0) or 0)
         if not 0 <= prefill <= base:
             raise ValueError('invalid text_prefill_num for speech delay')
@@ -325,6 +349,12 @@ class BulkSender:
         state.fallback = True
 
     def send_envelope(self, envelope):
+        if 'cleanup_shm' in envelope or 'release_shm' in envelope:
+            from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import (
+                OmniChunkTransferAdapter,
+            )
+
+            return OmniChunkTransferAdapter._send_single_request(self.adapter, envelope)
         tasks = envelope.get(_BATCH)
         if tasks is None:
             tasks = (envelope,)
@@ -334,6 +364,16 @@ class BulkSender:
         for task in tasks:
             req = task['request']
             state = self.states.get(id(req))
+            token = task.get('sender_token')
+            if not self.sender_task_active(task):
+                self._append_pending(pending)
+                pending.clear()
+                if state is not None:
+                    self._release(state)
+                if task.get('is_finished'):
+                    self.adapter._release_terminal_fence(req.external_req_id, token)
+                self._retire_send(task)
+                continue
             if task.get('_bulk_cancel_only') or getattr(req, 'status', None) in _FAILED:
                 self._append_pending(pending)
                 pending.clear()
@@ -341,6 +381,7 @@ class BulkSender:
                     self._release(state)
                 if not task.get('_bulk_cancel_only') and (task['is_finished'] or task['is_segment_finished']):
                     self._send_original(task)
+                self._retire_send(task)
                 continue
             try:
                 state = self._state(task)
@@ -359,6 +400,60 @@ class BulkSender:
                 if state is not None and task['is_finished']:
                     self._release(state)
         self._append_pending(pending)
+
+    def _retire_send(self, task):
+        """Release a cancelled generation after its queued work is consumed."""
+        adapter, rid = self.adapter, task['request'].external_req_id
+        token = task.get('sender_token')
+        with adapter._sender_state_lock:
+            token = token or adapter._sender_tokens.get(rid)
+            if token is not None and adapter._sender_tokens.get(rid) is token:
+                if token.cancelled and not token.terminal_pending:
+                    token.in_flight = False
+                    adapter._queue_shm_cleanup_locked(rid, token)
+                    adapter._sender_tokens.pop(rid, None)
+                    adapter._clear_sender_state_locked(rid)
+
+    def sender_task_active(self, task):
+        token = task.get('sender_token')
+        if token is None:
+            return True
+        # Natural completion queues a terminal before scheduler cleanup. Keep
+        # its earlier captured frames: unlike Omni's generic processor, the
+        # bulk accumulator cannot reconstruct them from the terminal task.
+        with self.adapter._sender_state_lock:
+            current = self.adapter._sender_tokens.get(task['request'].external_req_id) is token
+            draining_terminal = token.terminal_pending and getattr(task['request'], 'status', None) not in _FAILED
+            return current and (not token.cancelled or task.get('is_finished') or draining_terminal)
+
+    def discard_send(self, task):
+        """Retire an unrecoverable terminal without leaving its sender fenced."""
+        token = task.get('sender_token')
+        if token is not None and task.get('is_finished'):
+            rid = task['request'].external_req_id
+            with self.adapter._sender_state_lock:
+                if self.adapter._sender_tokens.get(rid) is token:
+                    token.cancelled = True
+                    token.cleanup_deferred = True
+            self.adapter._release_terminal_fence(rid, token)
+        self._retire_send(task)
+
+    def acknowledge_send(self, task):
+        """Acknowledge committed bytes before releasing a terminal fence."""
+        adapter, rid = self.adapter, task['request'].external_req_id
+        token = task.get('sender_token')
+        if token is None:
+            return
+        with adapter._sender_state_lock:
+            if adapter._sender_tokens.get(rid) is not token:
+                return
+            token.num_puts = max(token.num_puts, adapter.put_req_chunk[rid])
+            if task['is_finished']:
+                token.terminal_sent = True
+                token.in_flight = False
+        if task['is_finished']:
+            adapter._release_terminal_fence(rid, token)
+        self._retire_send(task)
 
     def _append_pending(self, pending):
         if not pending:
@@ -408,6 +503,8 @@ class BulkSender:
                 # The pinned save loop isolates failed requests. Preserve that
                 # behavior when a queue item now contains many ready chunks.
                 self.consumer['publication_exceptions'] += 1
+                self._release(record['state'])
+                self.discard_send(record['task'])
                 logger.warning('Bulk chunk publication failed for %s: %s', record['owner'], exc)
 
     def publish_record(self, record):
@@ -415,8 +512,11 @@ class BulkSender:
         request = task['request']
         # A concurrent abort invalidates unpublished ordinary audio. Finish
         # markers retain the original adapter's cancellation behavior.
-        if getattr(request, 'status', None) in _FAILED and not (task['is_finished'] or task['is_segment_finished']):
+        if not self.sender_task_active(task) or (
+            getattr(request, 'status', None) in _FAILED and not (task['is_finished'] or task['is_segment_finished'])
+        ):
             self._release(state)
+            self.discard_send(task)
             self.consumer['cancelled_ready_chunks'] += 1
             return False
         adapter, rid = self.adapter, request.external_req_id
@@ -431,9 +531,13 @@ class BulkSender:
         if success:
             adapter.put_req_chunk[rid] += 1
             adapter.ramp_chunk_count[rid] += 1
+            self.acknowledge_send(task)
             if task['is_finished']:
                 adapter.cleanup(request.request_id, rid)
                 self._release(state)
+        if not success and task['is_finished']:
+            self._release(state)
+            self.discard_send(task)
         if task['is_segment_finished']:
             for name in ('code_prompt_token_ids', 'requests_num_chunks_sent', 'ramp_chunk_count', '_cached_ic'):
                 getattr(adapter, name, {}).pop(rid, None)

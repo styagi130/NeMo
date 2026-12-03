@@ -40,7 +40,7 @@ def runner_class(path, enabled=False):
     methods = [n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in names]
 
     class Base:
-        def _maybe_run_batch_preprocess(self, req_ids, device):
+        def _maybe_run_batch_preprocess(self, req_ids, device, input_ids, inputs_embeds, num_scheduled_tokens_np):
             self.base_calls.append((list(req_ids), str(device)))
 
     cls = ast.ClassDef(
@@ -121,7 +121,7 @@ def test_actual_batch_preprocess_matches_disabled_path(counts, enabled):
     b.requests = a.requests
     ids = list(a.requests)
     for r in (a, b):
-        r._maybe_run_batch_preprocess(ids, torch.device('cpu'))
+        r._maybe_run_batch_preprocess(ids, torch.device('cpu'), None, None, r._omni_num_scheduled_tokens_np)
     assert a.base_calls == b.base_calls and a.model.calls == b.model.calls
     assert a.model_intermediate_buffer == b.model_intermediate_buffer
     status = b.get_prepost_status()['cpu_query_vector']

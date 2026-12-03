@@ -119,7 +119,12 @@ class NoGrowthAllocator:
             or len(kv.coordinator.single_type_managers) != 6
         ):
             return 'unsupported_layout'
-        if kv.enable_caching or kv.coordinator.enable_caching or kv.use_eagle or kv.coordinator.eagle_group_ids:
+        if (
+            kv.enable_caching
+            or kv.coordinator.block_pool.enable_caching
+            or kv.use_eagle
+            or kv.coordinator.eagle_group_ids
+        ):
             return 'prefix_or_speculation'
         if (
             kv.empty_kv_cache_blocks is not self.empty
@@ -140,7 +145,7 @@ class NoGrowthAllocator:
                 or manager.enable_caching
                 or manager.dcp_world_size != 1
                 or manager.pcp_world_size != 1
-                or manager._max_admission_blocks_per_request is not None
+                or manager.max_admission_blocks_per_request is not None
             ):
                 return 'unsupported_group'
             expected_size = 4096 if mamba else 400
@@ -237,7 +242,12 @@ class NoGrowthAllocator:
             or len(self.group_list) != 6
         ):
             return 'layout_changed'
-        if kv.enable_caching or self.coordinator.enable_caching or kv.use_eagle or self.coordinator.eagle_group_ids:
+        if (
+            kv.enable_caching
+            or self.coordinator.block_pool.enable_caching
+            or kv.use_eagle
+            or self.coordinator.eagle_group_ids
+        ):
             return 'prefix_or_speculation'
         if kv.empty_kv_cache_blocks is not self.empty or self.empty.blocks is not self.empty_blocks:
             return 'noncanonical_empty'
@@ -279,6 +289,7 @@ class NoGrowthAllocator:
         full_sequence_must_fit=False,
         reserved_blocks=0,
         has_scheduled_reqs=True,
+        skip_zeroing_group_ids=(),
     ):
         self._core()
         if self.closed:
@@ -301,11 +312,11 @@ class NoGrowthAllocator:
             has_scheduled_reqs,
         )
         try:
-            reason = self._guard(kv, *args)
+            reason = "zeroing_override" if skip_zeroing_group_ids else self._guard(kv, *args)
             if reason is not None:
                 self.counts['fallback_calls'] += 1
                 self.fallbacks[reason] += 1
-                return self.original(kv, *args)
+                return self.original(kv, *args, skip_zeroing_group_ids=skip_zeroing_group_ids)
             self.counts['fast_hits'] += 1
             return self.empty
         except BaseException:

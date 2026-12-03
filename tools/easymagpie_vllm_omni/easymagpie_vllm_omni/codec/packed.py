@@ -215,6 +215,19 @@ class CodecStateLayer(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return CodecStateBackend
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        """Unpack vLLM 0.32's raw pages into the codec's single typed state.
+
+        The allocator owns a [blocks, 1, 1, page_bytes] int8 view. Preserve
+        its block stride and storage, including interleaved or padded pages.
+        """
+        if kv_cache.dtype != torch.int8 or kv_cache.ndim != 4 or kv_cache.shape[1:3] != (1, 1):
+            raise ValueError("codec cache binding requires [blocks, 1, 1, page_bytes] int8 pages")
+        state_bytes = CODEC_STATE_ELEMENTS * torch.empty((), dtype=self.dtype).element_size()
+        if kv_cache.shape[-1] < state_bytes:
+            raise ValueError("codec cache page is smaller than the declared state")
+        self.kv_cache = (kv_cache[:, 0, 0, :state_bytes].view(self.dtype),)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         block_size = vllm_config.cache_config.mamba_block_size
         if block_size is None:

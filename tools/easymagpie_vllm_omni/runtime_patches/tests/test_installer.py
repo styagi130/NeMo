@@ -22,6 +22,7 @@ copies. No installed runtime packages, torch imports or GPU access are needed.
 import copy
 import difflib
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -151,17 +152,21 @@ class InstallerTests(unittest.TestCase):
     def test_wrong_missing_and_duplicate_version_rejected(self):
         path = next(self.site.glob('vllm-*.dist-info/METADATA'))
         original = path.read_text()
-        path.write_text(original.replace('Version: 0.26.0', 'Version: 0.26.1'))
+        path.write_text(original.replace(f'Version: {MANIFEST["distributions"]["vllm"]}', 'Version: 0.0.0'))
         with self.assertRaisesRegex(installer.PatchError, 'Requires exactly one'):
             installer.apply_runtime_patches(self.site)
         path.write_text(original)
         duplicate = self.site / 'duplicate.dist-info'
         duplicate.mkdir()
         (duplicate / 'METADATA').write_text(original)
+        # These calls share a process, unlike separate installer CLI runs.
+        # Refresh discovery after changing the temporary distribution set.
+        importlib.invalidate_caches()
         with self.assertRaisesRegex(installer.PatchError, 'Requires exactly one'):
             installer.apply_runtime_patches(self.site)
         shutil.rmtree(duplicate)
         shutil.rmtree(path.parent)
+        importlib.invalidate_caches()
         with self.assertRaisesRegex(installer.PatchError, 'Requires exactly one'):
             installer.apply_runtime_patches(self.site)
         self.assert_original()
@@ -203,7 +208,7 @@ class InstallerTests(unittest.TestCase):
     def test_manifest_cannot_add_or_redirect_targets(self):
         self.manifest['files'][0]['path'] = '../elsewhere.py'
         self.save_manifest()
-        with self.assertRaisesRegex(installer.PatchError, 'exactly the three'):
+        with self.assertRaisesRegex(installer.PatchError, 'exactly the four'):
             installer.apply_runtime_patches(self.site)
         self.assert_original()
 

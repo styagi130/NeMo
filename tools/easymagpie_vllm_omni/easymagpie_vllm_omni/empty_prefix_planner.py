@@ -38,7 +38,12 @@ class Planner:
             or sum(type(m) is FullAttentionManager for m in self.managers) != 1
         ):
             raise ValueError('exact five Mamba plus one FullAttention managers required')
-        if kv.enable_caching or self.coordinator.enable_caching or kv.use_eagle or self.coordinator.eagle_group_ids:
+        if (
+            kv.enable_caching
+            or self.coordinator.block_pool.enable_caching
+            or kv.use_eagle
+            or self.coordinator.eagle_group_ids
+        ):
             raise ValueError('prefix caching and speculation must remain disabled')
         if (
             getattr(self.coordinator.get_num_blocks_to_allocate, '__func__', None)
@@ -67,7 +72,7 @@ class Planner:
                 manager.dcp_world_size != 1
                 or manager.pcp_world_size != 1
                 or manager.block_size <= 0
-                or manager._max_admission_blocks_per_request is not None
+                or manager.max_admission_blocks_per_request is not None
             ):
                 raise ValueError('unsupported cache geometry')
             mode = manager.mamba_cache_mode if mamba else None
@@ -115,6 +120,7 @@ class Planner:
         num_local_computed_tokens,
         num_tokens_main_model,
         apply_admission_cap=False,
+        prefill_end=0,
     ):
         if (os.getpid(), threading.get_ident()) != (self.pid, self.tid):
             raise RuntimeError('original core predictor thread required')
@@ -128,6 +134,7 @@ class Planner:
             num_local_computed_tokens,
             num_tokens_main_model,
             apply_admission_cap,
+            prefill_end,
         )
         if (
             self.kv.coordinator is not self.kv_coordinator
@@ -138,7 +145,7 @@ class Planner:
             return self._fallback('layout_changed', args)
         if (
             self.kv.enable_caching
-            or self.coordinator.enable_caching
+            or self.coordinator.block_pool.enable_caching
             or self.kv.use_eagle
             or self.coordinator.eagle_group_ids
         ):
@@ -161,7 +168,7 @@ class Planner:
                 or manager.block_size != size
                 or manager.block_pool is not self.pool
                 or manager.enable_caching
-                or manager._max_admission_blocks_per_request is not None
+                or manager.max_admission_blocks_per_request is not None
                 or manager.dcp_world_size != 1
                 or manager.pcp_world_size != 1
             ):

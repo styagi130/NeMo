@@ -66,7 +66,7 @@ PYTHONPATH="$PWD" python tools/easymagpie_vllm_omni/scripts/convert_to_vllm.py \
 
 ### Setup the serving environment
 
-Serving needs a GPU, matching **vLLM 0.26.0 / vLLM-Omni 0.26.0** versions, and this package.
+Serving needs a GPU, **vLLM 0.32.0 / vLLM-Omni 0.32.0 / PyTorch 2.13.0**, and this package.
 It does not need NeMo after conversion:
 
 ```bash
@@ -128,15 +128,33 @@ python scripts/apply_runtime_patches.py
 bash scripts/run_optimized_server.sh /absolute/path/to/converted_model 8091
 ```
 
-The installer requires vLLM **0.26.0** and vLLM-Omni **0.26.0** and verifies the
+The installer requires vLLM **0.32.0** and vLLM-Omni **0.32.0** and verifies the
 exact upstream file hashes before changing files. Reapplying a fully installed
 patch is a no-op; incompatible or partially patched runtimes are rejected. The
 optimized launcher verifies installation and does not modify the runtime at startup.
-When upgrading a runtime that has only the earlier two hooks installed, rebuild
-the serving image or reinstall the pinned vLLM/vLLM-Omni packages before applying
-the current three-hook bundle. The installer deliberately rejects mixed patch states.
+When upgrading from 0.26 or an older hook bundle, rebuild the serving image or
+reinstall the pinned vLLM/vLLM-Omni packages before applying the current bundle.
+It covers complete-batch preprocessing, scheduler admission, opt-in blocking
+snapshot events and lazy video imports across four upstream files. The installer
+deliberately rejects mixed patch states.
 Install from the checkout when using these scripts; the runtime patch and deployment
 files are repository assets, not Python wheel package data.
+
+The 0.32 integration selects custom runners through Omni's `model_runner_cls`
+factory, preserves rolling audio context in the pooler payload, binds codec state
+to the raw byte-page allocator, and uses the current weight-mapping, Mamba metadata
+and connector interfaces. Nemotron-H shared experts still need the checkpoint's
+activation applied explicitly; routed-expert output scaling is handled by vLLM
+and must not be applied a second time. The runtime change does not require
+re-exporting existing model artifacts: their recorded exporter version remains
+provenance for the original conversion.
+
+Both Dockerfiles pin the same base manifest containing `linux/amd64` and
+`linux/arm64`. A Rust `nemotron-speech` frontend must separately support the 0.32
+engine wire format; updating this Python package does not update that frontend.
+Run the [CPU regressions](tests/README.md), then validate audio, incremental input
+and performance on the target GPU before deploying an upgraded runtime. The
+historical measurements below were collected before this runtime upgrade.
 
 The profile sets both engine capacities to **128**, FP32 codec parameters and SSM
 state, FP16 talker parameters with deliberate FP32 exceptions, and chunk sizes

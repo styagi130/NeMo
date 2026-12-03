@@ -66,7 +66,7 @@ def _eligible(owner, state, stage_id):
         return False
     if owner.request_states.get(state.request_id) is not state:
         return False
-    if owner._is_duplex_session_request(state):
+    if state.session_owned:
         return False
     pool = owner.stage_pools[0]
     return pool.final_output and getattr(pool.stage_client, 'final_output_type', None) == 'latent'

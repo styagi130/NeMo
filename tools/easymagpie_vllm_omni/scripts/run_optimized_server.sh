@@ -1,5 +1,5 @@
 #!/bin/bash
-# Opt-in profile validated on a standalone H100 with vLLM/vLLM-Omni 0.26.0.
+# Opt-in profile ported to vLLM/vLLM-Omni 0.32.0; see README for validation scope.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -32,7 +32,7 @@ from easymagpie_vllm_omni.scheduler import (
     _poll_fenced_codec_chunk,
     _process_fenced_codec_chunks,
 )
-from test_scheduler import _codec_poll_state
+from test_scheduler import _codec_poll_state, registered_entry
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.request import RequestStatus
 from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import OmniChunkTransferAdapter
@@ -214,11 +214,11 @@ def test_poll_fence_delays_final_metadata_until_previous_output_settles():
     )
     request.num_in_flight_tokens = 3
     before = request.additional_information
-    assert _poll_fenced_codec_chunk(adapter, request) is False
+    assert _poll_fenced_codec_chunk(adapter, registered_entry(adapter, request)) is False
     assert request.additional_information is before and not adapter.upstream_exhausted_requests
     assert adapter.get_req_chunk[request.request_id] == 0
     request.num_in_flight_tokens = 0
-    assert _poll_fenced_codec_chunk(adapter, request) is True
+    assert _poll_fenced_codec_chunk(adapter, registered_entry(adapter, request)) is True
     assert request.request_id in adapter.upstream_exhausted_requests
     assert request.num_computed_tokens == 3 and request.num_prompt_tokens == 5
 

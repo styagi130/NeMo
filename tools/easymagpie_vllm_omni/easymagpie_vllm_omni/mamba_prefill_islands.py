@@ -33,10 +33,27 @@ import torch
 
 _STAMP = object()
 _STAMP_NAME = "_easymagpie_cold71_contract"
-_BACKEND_SHA = "4882f993d6124c09ad09283855a278e49fd5030accc91940c8c80d80af58231b"
-_MIXER_SHA = "de92464601f291447fa4a4717464a5c8ad7a62f07e254a08c7950e5b0b29d20e"
-_BASE_BACKEND_SHA = "b45db062d22f1b6283c58c8ce6dd8b0e2e6ab6a2d4a331a01c96898f24de61d1"
+# Reviewed vLLM 0.32 sources. The no-prefix-cache, no-ReplaySSM path retains
+# the two-state cold-prefill contract; checkpoint routing is never captured.
+_BACKEND_SHA = "b0fde58ef5f948274644e7ec6b86ae104e79911a6be2e447b7c3aac0d7dfb879"
+_MIXER_SHA = "68252ec35686631feb1aed8063cc76e41277eacfcfeb95f094bc329dbd1e7797"
+_BASE_BACKEND_SHA = "aea13c0ecc7c8d6a6812fa25e94cb77f0cd312f63e7ae21ced4070983df83de4"
 _TOKENS = 71
+
+
+def validate_runtime_sources():
+    """Check the complete upstream contract without initializing a GPU."""
+    from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+    from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
+    from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadataBuilder
+
+    for cls, expected in (
+        (MambaMixer2, _MIXER_SHA),
+        (Mamba2AttentionMetadataBuilder, _BACKEND_SHA),
+        (BaseMambaAttentionMetadataBuilder, _BASE_BACKEND_SHA),
+    ):
+        if hashlib.sha256(Path(inspect.getfile(cls)).read_bytes()).hexdigest() != expected:
+            raise RuntimeError(f"Pinned {cls.__name__} implementation changed")
 
 
 def stamp_metadata(metadata, common):
@@ -50,6 +67,8 @@ def stamp_metadata(metadata, common):
         and metadata.num_decodes == 0
         and metadata.num_decode_tokens == 0
         and not metadata.prep_initial_states
+        and metadata.checkpoint_meta is None
+        and metadata.checkpoint_chunk_idx is None
     ):
         return metadata
     starts = common.query_start_loc_cpu
@@ -70,19 +89,13 @@ def stamp_metadata(metadata, common):
 def install_metadata_stamp():
     """One version-bound builder wrapper; allocation/accounting stays upstream."""
     from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
-    from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadataBuilder
 
+    validate_runtime_sources()
     cls = Mamba2AttentionMetadataBuilder
     if getattr(cls.build, "_cold71_stamp", False):
         if not getattr(cls.update_block_table, "_cold71_routing_stamp", False):
             raise RuntimeError("Incomplete cold71 metadata hook installation")
         return
-    path = Path(inspect.getfile(cls))
-    if hashlib.sha256(path.read_bytes()).hexdigest() != _BACKEND_SHA:
-        raise RuntimeError("Pinned Mamba2 metadata builder changed")
-    base_path = Path(inspect.getfile(BaseMambaAttentionMetadataBuilder))
-    if hashlib.sha256(base_path.read_bytes()).hexdigest() != _BASE_BACKEND_SHA:
-        raise RuntimeError("Pinned Mamba routing metadata builder changed")
     original = cls.build
     original_update = cls.update_block_table
 
@@ -249,8 +262,8 @@ def make_metadata(batch, chunk_size, pages, device):
     from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
     starts_cpu = torch.arange(batch + 1, dtype=torch.int32) * _TOKENS
-    chunks, seq_indices, last = BaseMambaAttentionMetadataBuilder._compute_chunk_metadata(
-        None, chunk_size, batch, torch.zeros(batch, dtype=torch.int32), starts_cpu
+    chunks, seq_indices, last, _ = BaseMambaAttentionMetadataBuilder._compute_chunk_metadata(
+        chunk_size, batch, torch.zeros(batch, dtype=torch.int32), starts_cpu
     )
     nums, batch_ptr, offsets = compute_causal_conv1d_metadata(starts_cpu, device=device)
     upload = lambda value: torch.tensor(value, dtype=torch.int32, device=device)
@@ -262,15 +275,10 @@ def make_metadata(batch, chunk_size, pages, device):
         num_reqs=batch,
         has_initial_states_p=torch.zeros(batch, dtype=torch.bool, device=device),
         query_start_loc_p=starts_cpu.to(device),
-        num_computed_tokens_p=None,
         state_indices_tensor_p=upload(pages),
         state_indices_tensor_d=torch.empty((0, 1), dtype=torch.int32, device=device),
         query_start_loc_d=None,
         num_accepted_tokens=None,
-        block_idx_last_scheduled_token=None,
-        block_idx_first_scheduled_token_p=None,
-        block_idx_last_computed_token=None,
-        block_idx_last_scheduled_token_prev_step=None,
         seq_lens=upload([_TOKENS] * batch),
         cu_chunk_seqlen_p=upload(chunks),
         last_chunk_indices_p=upload(last),
@@ -441,20 +449,21 @@ def prewarm_model(model, runner, batches=tuple(range(1, 9))):
     if (
         config.cache_config.mamba_cache_mode != "none"
         or config.cache_config.enable_prefix_caching
+        or config.cache_config.use_replayssm
         or config.num_speculative_tokens != 0
         or config.parallel_config.tensor_parallel_size != 1
         or config.parallel_config.pipeline_parallel_size != 1
         or config.parallel_config.data_parallel_size != 1
     ):
         raise RuntimeError("Unsupported cache/speculation/parallel configuration")
-    if hashlib.sha256(Path(inspect.getfile(MambaMixer2)).read_bytes()).hexdigest() != _MIXER_SHA:
-        raise RuntimeError("Pinned MambaMixer2 implementation changed")
+    validate_runtime_sources()
     layers = [layer for layer in model.backbone.modules() if isinstance(layer, MambaMixer2)]
     if len(layers) != 14:
         raise RuntimeError("Expected14 checkpoint Mamba layers")
     for layer in layers:
         if (
             layer.num_spec
+            or layer.use_replayssm
             or len(layer.kv_cache) != 2
             or any(value.device.type != "cuda" or value.shape[0] < 9 for value in layer.kv_cache)
         ):

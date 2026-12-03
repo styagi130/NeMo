@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Streaming request metadata propagation for vLLM-Omni 0.26.
+"""Streaming request metadata propagation for vLLM-Omni 0.32.
 
 The upstream resume path does not merge ``additional_information`` into
 ``model_intermediate_buffer``. Preserve model-generated state while forwarding
@@ -30,7 +30,6 @@ import torch
 from easymagpie_vllm_omni.batched_feedback import feedback_merge_status, try_merge_feedback
 from easymagpie_vllm_omni.feedback_snapshot import is_owned_feedback
 from vllm_omni.engine.serialization import deserialize_additional_information
-from vllm_omni.worker import gpu_ar_worker, gpu_generation_worker
 from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
 from vllm_omni.worker.gpu_ar_worker import GPUARWorker
 from vllm_omni.worker.gpu_generation_model_runner import GPUGenerationModelRunner
@@ -113,8 +112,10 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
             counters["fallback_calls"] += 1
         return [int(host[index]) for index in range(count)]
 
-    def _maybe_run_batch_preprocess(self, req_ids: list[str], device: torch.device) -> None:
-        super()._maybe_run_batch_preprocess(req_ids, device)
+    def _maybe_run_batch_preprocess(self, req_ids, device, input_ids, inputs_embeds, num_scheduled_tokens_np):
+        handled = super()._maybe_run_batch_preprocess(
+            req_ids, device, input_ids, inputs_embeds, num_scheduled_tokens_np
+        )
         prepare = getattr(self.model, "prepare_decode_batch", None)
         if callable(prepare):
             starts = self._query_starts_cpu(len(req_ids), "batch_preprocess")
@@ -143,6 +144,7 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
                     prepare(rows, device, request_keys=request_keys)
             else:
                 prepare(rows, device)
+        return handled
 
     def _try_complete_decode_preprocess(self, input_ids, inputs_embeds, counts) -> bool:
         if self._try_complete_q1_preprocess(input_ids, inputs_embeds, counts):
@@ -217,6 +219,8 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
                 _omni_prompt_len=prompt_len,
                 _omni_num_computed_tokens=computed,
                 _omni_is_prefill=False,
+                _omni_max_tokens=getattr(getattr(self.requests[req_id], "sampling_params", None), "max_tokens", None),
+                _omni_seed=getattr(getattr(self.requests[req_id], "sampling_params", None), "seed", None),
             )
             self._update_intermediate_buffer(req_id, prepared.pop(start))
         self._batched_decode_input_hits = getattr(self, "_batched_decode_input_hits", 0) + 1
@@ -369,12 +373,14 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
 
         return super()._update_streaming_request(req_id, new_req_data)
 
-    def _build_omni_mm_payload(self, *, mm_cpu, rid, **kwargs):
+    def _build_omni_pooler_payload(self, *, mm_cpu, rid, **kwargs):
         # Keep each EOS continuation tensor on its own request and off the codec connector.
         contexts = (mm_cpu or {}).get("rolling_contexts", {})
         context = contexts.get(rid)
         clean = {key: value for key, value in (mm_cpu or {}).items() if key != "rolling_contexts"}
-        result = super()._build_omni_mm_payload(mm_cpu=clean, rid=rid, **kwargs)
+        # Omni 0.32 moved multimodal slicing into a module helper. Intercept its
+        # caller so per-request continuation context still reaches the frontend.
+        result = super()._build_omni_pooler_payload(mm_cpu=clean, rid=rid, **kwargs)
         if context is not None:
             result["model_outputs.rolling_context"] = context.clone()
         return result
@@ -382,6 +388,10 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
 
 class EasyMagpieGPUARWorker(GPUARWorker):
     """GPU AR worker that constructs :class:`EasyMagpieGPUARModelRunner`."""
+
+    # Omni 0.32 constructs runners through this class attribute. Replacing its
+    # module-level import no longer changes the worker's selected runner.
+    model_runner_cls = EasyMagpieGPUARModelRunner
 
     def compile_or_warm_up_model(self):
         # Capture only after upstream kernel warmup, graph capture and cache
@@ -405,17 +415,6 @@ class EasyMagpieGPUARWorker(GPUARWorker):
             "ready": completed and status["enabled"] and status["frozen"] and status["entries"] == 112,
             "startup_hook": "EasyMagpieGPUARWorker.after_ordinary_warmup",
         }
-
-    def init_device(self):
-        # GPUARWorker hardcodes its module-level GPUARModelRunner symbol rather
-        # than exposing a runner-class hook. Swap it only while the base method
-        # constructs this worker's runner; each worker lives in its own process.
-        original_runner_cls = gpu_ar_worker.GPUARModelRunner
-        gpu_ar_worker.GPUARModelRunner = EasyMagpieGPUARModelRunner
-        try:
-            return super().init_device()
-        finally:
-            gpu_ar_worker.GPUARModelRunner = original_runner_cls
 
 
 def batch_waveforms_to_cpu(outputs: Any) -> Any:
@@ -482,10 +481,4 @@ class EasyMagpieCodecGPUGenerationModelRunner(GPUGenerationModelRunner):
 class EasyMagpieCodecGPUGenerationWorker(GPUGenerationWorker):
     """Construct the codec runner through the upstream worker."""
 
-    def init_device(self):
-        original_runner_cls = gpu_generation_worker.GPUGenerationModelRunner
-        gpu_generation_worker.GPUGenerationModelRunner = EasyMagpieCodecGPUGenerationModelRunner
-        try:
-            return super().init_device()
-        finally:
-            gpu_generation_worker.GPUGenerationModelRunner = original_runner_cls
+    model_runner_cls = EasyMagpieCodecGPUGenerationModelRunner

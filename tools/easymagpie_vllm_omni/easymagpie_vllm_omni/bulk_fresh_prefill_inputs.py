@@ -345,6 +345,8 @@ class BulkFreshInputs:
                     _omni_prompt_len=prompt_len,
                     _omni_num_computed_tokens=computed,
                     _omni_is_prefill=True,
+                    _omni_max_tokens=getattr(getattr(request, "sampling_params", None), "max_tokens", None),
+                    _omni_seed=getattr(getattr(request, "sampling_params", None), "seed", None),
                 )
                 model._maybe_set_lt_sampling_params(info)
             prefixes = [list(row[2]["prefill_text_tokens"]) for row in metadata]

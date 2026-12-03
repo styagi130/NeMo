@@ -1,5 +1,5 @@
 #!/bin/bash
-# Requires vLLM / vLLM-Omni 0.26.0.
+# Requires vLLM / vLLM-Omni 0.32.0.
 set -e
 
 MODEL="${1:?Usage: run_server.sh <model_dir> [port]}"

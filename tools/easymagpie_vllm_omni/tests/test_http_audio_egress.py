@@ -61,8 +61,20 @@ def owner_state(rid='r', marked=True, queue=None):
     owner.request_states = {rid: state}
     owner.output_async_queue = queue if queue is not None else asyncio.Queue()
     owner.stage_pools = [
-        NS(final_output=True, stage_client=NS(final_output_type='latent')),
-        NS(final_output=True, stage_client=NS(final_output_type='audio')),
+        NS(
+            final_output=True,
+            live_replica_ids=lambda: [0],
+            stage_vllm_config=NS(kv_transfer_config=None),
+            stage_client=NS(final_output_type='latent'),
+            record_stage_failure=lambda: None,
+        ),
+        NS(
+            final_output=True,
+            live_replica_ids=lambda: [0],
+            stage_vllm_config=NS(kv_transfer_config=None),
+            stage_client=NS(final_output_type='audio'),
+            record_stage_failure=lambda: None,
+        ),
     ]
     owner._cfg_tracker = NS(
         is_companion=lambda rid: False, has_companions=lambda rid: False, cleanup_parent=lambda rid: []
@@ -136,7 +148,7 @@ def test_scope_guards_keep_output(case):
         if case == 'mixed_modalities':
             state.final_output_stage_ids = {0, 1}
         if case == 'duplex':
-            owner._is_duplex_session_request = lambda state: True
+            state.session_owned = True
         if case == 'forged_boolean':
             state.prompt[gate._PROMPT_KEY] = True
         if case == 'wrong_stage_type':
@@ -146,8 +158,12 @@ def test_scope_guards_keep_output(case):
         if case == 'finished_state':
             owner.request_states.clear()
         value = output()
+        assert not gate._eligible(owner, state, 0)
         await route(owner, state, value)
-        assert owner.output_async_queue.get_nowait().engine_outputs is value
+        if case == 'duplex':
+            assert owner.output_async_queue.empty()  # Owned by the duplex session in 0.32.
+        else:
+            assert owner.output_async_queue.get_nowait().engine_outputs is value
 
     asyncio.run(check())
 
@@ -232,7 +248,7 @@ def test_actual_processed_output_errors_cleanup_and_late_output():
         message = owner.output_async_queue.get_nowait()
         assert isinstance(message, ErrorMessage) and message.error == 'controlled error'
         assert message.status_code == 503
-        assert owner.cleaned == [(['r'], {'abort': True, 'close_duplex_sessions': True})]
+        assert owner.cleaned == [(['r'], {'abort': True, 'release_owners': True})]
         await owner._handle_processed_outputs(0, 0, [output()])
         assert owner.output_async_queue.empty()
 
@@ -296,6 +312,8 @@ def test_concurrent_blocked_put_cancel_scope_and_queue_methods():
 
 def make_serving():
     server = object.__new__(OmniOpenAIServingSpeech)
+    server.uploaded_speakers = {}
+    server._adapter = None
     server.engine_client = object()
     server._tts_model_type, server._diffusion_mode = 'easymagpie', False
 
@@ -397,7 +415,7 @@ def test_marker_survives_actual_janus_request_handoff_and_is_not_preprocessed_wi
     import threading
 
     import janus
-    from vllm.inputs.preprocess import InputPreprocessor
+    from vllm.renderers.base import BaseRenderer
     from vllm_omni.engine.messages import StageSubmissionMessage
 
     async def check():
@@ -406,9 +424,7 @@ def test_marker_survives_actual_janus_request_handoff_and_is_not_preprocessed_wi
             gate._PROMPT_KEY: gate._CAPABILITY,
             'additional_information': {'speaker_id': 'eng'},
         }
-        processor = object.__new__(InputPreprocessor)
-        processor._truncate_inputs = lambda ids, kwargs: ids
-        processed = processor._prompt_to_llm_inputs(prompt)
+        processed = BaseRenderer._process_tokens(NS(), prompt)
         assert gate._PROMPT_KEY not in processed
         assert processed['prompt_token_ids'] == [1, 2, 3]
         msg = StageSubmissionMessage(

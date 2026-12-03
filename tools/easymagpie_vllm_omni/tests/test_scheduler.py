@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for EasyMagpie streaming accounting on vLLM-Omni 0.26."""
+"""Tests for EasyMagpie streaming accounting on vLLM-Omni 0.32."""
 from __future__ import annotations
 
 import threading
 from collections import defaultdict, deque
+from copy import copy
 from types import SimpleNamespace
 
 import pytest
@@ -32,10 +33,31 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
-from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import OmniChunkTransferAdapter
+from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import (
+    OmniChunkTransferAdapter,
+    _LoadEntry,
+)
 
 
-def test_segment_stop_accounting_uses_upstream_026():
+class RequestFixture(SimpleNamespace):
+    __hash__ = object.__hash__
+    __eq__ = object.__eq__
+
+
+def registered_entry(adapter, request):
+    request.external_req_id = request.request_id
+    if not hasattr(adapter, '_registered_load_entries'):
+        adapter._registered_load_entries = {}
+        adapter._receiver_state_lock = threading.RLock()
+        adapter._easymagpie_chunk_lock = adapter._receiver_state_lock
+    entry = adapter._registered_load_entries.get(request.request_id)
+    if entry is None or entry.request is not request:
+        entry = _LoadEntry(request)
+        adapter._registered_load_entries[request.request_id] = entry
+    return entry
+
+
+def test_segment_stop_accounting_uses_upstream_032():
     assert EasyMagpieARAsyncScheduler.update_from_output is OmniARAsyncScheduler.update_from_output
     assert EasyMagpieARAsyncScheduler._update_request_with_output is OmniARAsyncScheduler._update_request_with_output
 
@@ -74,13 +96,19 @@ def test_late_streaming_sentinel_flushes_codec_tail_without_resuming(monkeypatch
     scheduler.requests = {request.request_id: request}
     scheduler.running = []
     scheduler.waiting = FCFSRequestQueue()
-    scheduler.skipped_waiting = FCFSRequestQueue([request])
+    scheduler.kv_holding_waiting = FCFSRequestQueue([request])
+    scheduler.deferred_waiting = set()
     scheduler.num_waiting_for_streaming_input = 1
     saved = []
+
+    def save(multimodal_output, request, **kwargs):
+        assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        assert kwargs['force_request_finished'] is True
+        saved.append({'multimodal_output': multimodal_output, 'request': request, **kwargs})
+
     scheduler.chunk_transfer_adapter = SimpleNamespace(
-        save_async=lambda multimodal_output, request: saved.append(
-            {"multimodal_output": multimodal_output, "request": request}
-        )
+        save_async=save,
+        has_active_sender=lambda rid: True,
     )
     monkeypatch.setattr(OmniARAsyncScheduler, "finish_requests", Scheduler.finish_requests)
     monkeypatch.setattr(scheduler, "_free_request", lambda req, **kwargs: scheduler.requests.pop(req.request_id))
@@ -96,18 +124,19 @@ def test_late_streaming_sentinel_flushes_codec_tail_without_resuming(monkeypatch
         assert talker2code2wav_async_chunk(manager, frame, request) is None
 
     sentinel = Request(request.request_id, [0], SamplingParams(max_tokens=1), None, resumable=False)
+    queued_request = copy(request)
     scheduler.add_request(sentinel)
 
     assert request.status == RequestStatus.FINISHED_STOPPED
     assert scheduler.num_waiting_for_streaming_input == 0
     assert not scheduler.requests and not scheduler.running
-    assert not scheduler.waiting and not scheduler.skipped_waiting
+    assert not scheduler.waiting and not scheduler.kv_holding_waiting
     assert len(saved) == 1
     terminal = saved[0]["request"]
     assert terminal.is_finished() and not terminal.resumable
     # Closing must not turn queued segment callbacks into premature terminal flushes.
-    assert request.resumable
-    segment = talker2code2wav_async_chunk(manager, frame if tail_frames else None, request, is_finished=True)
+    assert queued_request.resumable
+    segment = talker2code2wav_async_chunk(manager, frame if tail_frames else None, queued_request, is_finished=True)
     if tail_frames:
         assert segment is None
     else:
@@ -154,7 +183,7 @@ def test_late_close_override_leaves_other_admissions_unchanged(monkeypatch, kind
 def test_resume_uses_exact_discard_count_and_forwards_chunk_metadata(monkeypatch, outstanding):
     scheduler = object.__new__(EasyMagpieARAsyncScheduler)
     scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
-    session = SimpleNamespace(
+    session = RequestFixture(
         async_tokens_to_discard=0,
         num_computed_tokens=20,
         num_output_placeholders=outstanding,
@@ -183,7 +212,7 @@ def test_resume_uses_exact_discard_count_and_forwards_chunk_metadata(monkeypatch
 def test_resume_recomputes_last_token_without_replacing_codec_metadata(monkeypatch, computed):
     scheduler = object.__new__(EasyMagpieARAsyncScheduler)
     scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=1))
-    session = SimpleNamespace(
+    session = RequestFixture(
         num_computed_tokens=computed,
         num_output_placeholders=0,
         num_tokens=5,
@@ -203,7 +232,8 @@ def test_resume_recomputes_last_token_without_replacing_codec_metadata(monkeypat
 def test_native_codec_chunk_appends_prompt_without_resetting_state(monkeypatch):
     adapter = object.__new__(OmniChunkTransferAdapter)
     adapter._easymagpie_num_quantizers = 2
-    adapter._easymagpie_chunk_lock = threading.Lock()
+    adapter._receiver_state_lock = threading.RLock()
+    adapter._easymagpie_chunk_lock = adapter._receiver_state_lock
     adapter.get_req_chunk = {"request": 1}
     request = SimpleNamespace(
         prompt_token_ids=[0, 0],
@@ -215,7 +245,8 @@ def test_native_codec_chunk_appends_prompt_without_resetting_state(monkeypatch):
         update_block_hashes=lambda: None,
     )
 
-    def fake_poll(self, req):
+    def fake_poll(self, entry):
+        req = entry.request
         req.prompt_token_ids = [0]
         req._all_token_ids[:] = []
         req.num_computed_tokens = 0
@@ -224,7 +255,7 @@ def test_native_codec_chunk_appends_prompt_without_resetting_state(monkeypatch):
 
     monkeypatch.setattr(OmniChunkTransferAdapter, "_poll_single_request", fake_poll)
 
-    assert _poll_native_codec_chunk(adapter, request) is True
+    assert _poll_native_codec_chunk(adapter, registered_entry(adapter, request)) is True
     assert request.prompt_token_ids == [0, 0, 0, 0, 0]
     assert request._all_token_ids == [0, 0, 0, 0, 0]
     assert request.num_prompt_tokens == 5
@@ -240,7 +271,7 @@ def test_native_codec_chunk_appends_prompt_without_resetting_state(monkeypatch):
         additional_information=None,
         update_block_hashes=lambda: None,
     )
-    assert _poll_native_codec_chunk(adapter, prewarm_request) is True
+    assert _poll_native_codec_chunk(adapter, registered_entry(adapter, prewarm_request)) is True
     assert prewarm_request.prompt_token_ids == [0, 0, 0]
     assert prewarm_request._all_token_ids == [0, 0, 0]
     assert prewarm_request.num_computed_tokens == 0
@@ -249,7 +280,8 @@ def test_native_codec_chunk_appends_prompt_without_resetting_state(monkeypatch):
 def test_native_codec_empty_segment_marker_does_not_reset_state(monkeypatch):
     adapter = object.__new__(OmniChunkTransferAdapter)
     adapter._easymagpie_num_quantizers = 2
-    adapter._easymagpie_chunk_lock = threading.Lock()
+    adapter._receiver_state_lock = threading.RLock()
+    adapter._easymagpie_chunk_lock = adapter._receiver_state_lock
     request = SimpleNamespace(
         prompt_token_ids=[0, 0, 0],
         request_id="request",
@@ -260,7 +292,8 @@ def test_native_codec_empty_segment_marker_does_not_reset_state(monkeypatch):
         update_block_hashes=lambda: None,
     )
 
-    def fake_poll(self, req):
+    def fake_poll(self, entry):
+        req = entry.request
         # The base adapter resets these fields before deciding that an empty
         # non-terminal segment marker is not a schedulable codec chunk.
         req.prompt_token_ids = []
@@ -272,7 +305,7 @@ def test_native_codec_empty_segment_marker_does_not_reset_state(monkeypatch):
 
     monkeypatch.setattr(OmniChunkTransferAdapter, "_poll_single_request", fake_poll)
 
-    assert _poll_native_codec_chunk(adapter, request) is False
+    assert _poll_native_codec_chunk(adapter, registered_entry(adapter, request)) is False
     assert request.prompt_token_ids == [0, 0, 0]
     assert request._all_token_ids == [0, 0, 0]
     assert request.num_prompt_tokens == 3
@@ -282,7 +315,8 @@ def test_native_codec_empty_segment_marker_does_not_reset_state(monkeypatch):
 def test_native_codec_loaded_empty_segment_marker_is_not_scheduled(monkeypatch):
     adapter = object.__new__(OmniChunkTransferAdapter)
     adapter._easymagpie_num_quantizers = 2
-    adapter._easymagpie_chunk_lock = threading.Lock()
+    adapter._receiver_state_lock = threading.RLock()
+    adapter._easymagpie_chunk_lock = adapter._receiver_state_lock
     adapter._finished_load_reqs = {"request"}
     adapter.upstream_exhausted_requests = set()
     request = SimpleNamespace(
@@ -295,7 +329,8 @@ def test_native_codec_loaded_empty_segment_marker_is_not_scheduled(monkeypatch):
         update_block_hashes=lambda: None,
     )
 
-    def fake_poll(self, req):
+    def fake_poll(self, entry):
+        req = entry.request
         req.prompt_token_ids = []
         req._all_token_ids[:] = []
         req.num_prompt_tokens = 0
@@ -305,7 +340,7 @@ def test_native_codec_loaded_empty_segment_marker_is_not_scheduled(monkeypatch):
 
     monkeypatch.setattr(OmniChunkTransferAdapter, "_poll_single_request", fake_poll)
 
-    assert _poll_native_codec_chunk(adapter, request) is False
+    assert _poll_native_codec_chunk(adapter, registered_entry(adapter, request)) is False
     assert request.prompt_token_ids == [0, 0, 0]
     assert request._all_token_ids == [0, 0, 0]
     assert request.num_prompt_tokens == 3
@@ -324,7 +359,7 @@ def test_native_codec_control_marker_queue_liveness(marker, audio_shape, queue_m
     ref = request.additional_information["codes"]["ref"]
     terminal = marker == "finished"
 
-    received = _poll_native_codec_chunk(adapter, request)
+    received = _poll_native_codec_chunk(adapter, registered_entry(adapter, request))
     assert (request.request_id in adapter.upstream_exhausted_requests) is terminal
     assert request.resumable is not terminal
     assert request.prompt_token_ids == [0, 0, 0]
@@ -354,10 +389,10 @@ def test_native_codec_segment_then_audio_then_terminal_keeps_state(queue_method)
     adapter, request = _codec_poll_state(
         [{"meta": {"is_segment_finished": True}}, {"codes": {"audio": frames}}, {"meta": {"finished": True}}]
     )
-    assert _poll_native_codec_chunk(adapter, request) is False
+    assert _poll_native_codec_chunk(adapter, registered_entry(adapter, request)) is False
     assert request.request_id not in adapter._finished_load_reqs
 
-    assert _poll_native_codec_chunk(adapter, request) is True
+    assert _poll_native_codec_chunk(adapter, registered_entry(adapter, request)) is True
     assert request.prompt_token_ids == [0] * 5
     assert request._all_token_ids == [0] * 5
     assert request.num_computed_tokens == 3
@@ -372,7 +407,7 @@ def test_native_codec_segment_then_audio_then_terminal_keeps_state(queue_method)
     request.status = RequestStatus.WAITING_FOR_CHUNK
     adapter.requests_with_ready_chunks.clear()
     adapter.segment_finished_requests.clear()
-    assert _poll_native_codec_chunk(adapter, request) is True
+    assert _poll_native_codec_chunk(adapter, registered_entry(adapter, request)) is True
     getattr(adapter, queue_method)(running, parked, RequestStatus.RUNNING, adapter._finished_load_reqs)
     assert running == [request]
     assert not parked
@@ -386,10 +421,12 @@ def test_native_codec_segment_then_audio_then_terminal_keeps_state(queue_method)
 def test_native_codec_poll_without_arrival_preserves_metadata(monkeypatch):
     adapter = object.__new__(OmniChunkTransferAdapter)
     adapter._easymagpie_num_quantizers = 2
-    adapter._easymagpie_chunk_lock = threading.Lock()
+    adapter._receiver_state_lock = threading.RLock()
+    adapter._easymagpie_chunk_lock = adapter._receiver_state_lock
     info = {"codes": {"audio": torch.ones(3, 2)}, "meta": {"chunk_seq": 1}}
     request = SimpleNamespace(
         request_id="request",
+        external_req_id="request",
         prompt_token_ids=[0, 0, 0],
         _all_token_ids=[0, 0, 0],
         num_computed_tokens=3,
@@ -399,7 +436,7 @@ def test_native_codec_poll_without_arrival_preserves_metadata(monkeypatch):
     )
     monkeypatch.setattr(OmniChunkTransferAdapter, "_poll_single_request", lambda *args: False)
 
-    assert _poll_native_codec_chunk(adapter, request) is False
+    assert _poll_native_codec_chunk(adapter, registered_entry(adapter, request)) is False
     assert request.additional_information is info
     assert request.num_computed_tokens == 3
     assert request.prompt_token_ids == [0, 0, 0]
@@ -408,6 +445,7 @@ def test_native_codec_poll_without_arrival_preserves_metadata(monkeypatch):
 def test_native_codec_streaming_update_preserves_state_and_resumes_polling():
     scheduler = object.__new__(EasyMagpieCodecScheduler)
     scheduler.chunk_transfer_adapter = SimpleNamespace(segment_finished_requests={"request"})
+    scheduler.deferred_waiting = set()
     scheduler.num_waiting_for_streaming_input = 1
     scheduler.log_stats = False
 
@@ -418,7 +456,7 @@ def test_native_codec_streaming_update_preserves_state_and_resumes_polling():
 
     original_prompt = [0, 0, 0, 0, 0]
     original_all_tokens = [0, 0, 0, 0, 0]
-    session = SimpleNamespace(
+    session = RequestFixture(
         request_id="request",
         prompt_token_ids=original_prompt,
         _all_token_ids=original_all_tokens,
@@ -431,7 +469,7 @@ def test_native_codec_streaming_update_preserves_state_and_resumes_polling():
         update_block_hashes=lambda: None,
         status=RequestStatus.WAITING_FOR_STREAMING_REQ,
     )
-    scheduler.skipped_waiting = _SkippedWaiting([session])
+    scheduler.kv_holding_waiting = _SkippedWaiting([session])
     enqueued = []
     scheduler._enqueue_waiting_request = enqueued.append
     update = SimpleNamespace(
@@ -453,7 +491,7 @@ def test_native_codec_streaming_update_preserves_state_and_resumes_polling():
     assert session.status == RequestStatus.WAITING
     assert scheduler.num_waiting_for_streaming_input == 0
     assert scheduler.chunk_transfer_adapter.segment_finished_requests == set()
-    assert scheduler.skipped_waiting == []
+    assert scheduler.kv_holding_waiting == []
     assert enqueued == [session]
 
 
@@ -461,12 +499,13 @@ def test_native_codec_streaming_update_preserves_state_and_resumes_polling():
     ("status", "queue_name", "num_waiting"),
     [
         (RequestStatus.WAITING, "waiting", 0),
-        (RequestStatus.WAITING_FOR_STREAMING_REQ, "skipped_waiting", 1),
+        (RequestStatus.WAITING_FOR_STREAMING_REQ, "kv_holding_waiting", 1),
     ],
 )
 def test_native_codec_segment_resume_stays_on_cached_request_path(status, queue_name, num_waiting):
     scheduler = object.__new__(EasyMagpieCodecScheduler)
     scheduler.chunk_transfer_adapter = SimpleNamespace(segment_finished_requests={"request"})
+    scheduler.deferred_waiting = set()
     scheduler.num_waiting_for_streaming_input = num_waiting
     scheduler.running = []
 
@@ -475,7 +514,7 @@ def test_native_codec_segment_resume_stays_on_cached_request_path(status, queue_
             for request in requests:
                 self.remove(request)
 
-    session = SimpleNamespace(
+    session = RequestFixture(
         request_id="request",
         prompt_token_ids=[0] * 6,
         _all_token_ids=[0] * 6,
@@ -484,13 +523,13 @@ def test_native_codec_segment_resume_stays_on_cached_request_path(status, queue_
         status=status,
     )
     scheduler.waiting = _RequestQueue()
-    scheduler.skipped_waiting = _RequestQueue()
+    scheduler.kv_holding_waiting = _RequestQueue()
     getattr(scheduler, queue_name).append(session)
 
     scheduler._resume_codec_after_segment(session)
 
     assert scheduler.waiting == []
-    assert scheduler.skipped_waiting == []
+    assert scheduler.kv_holding_waiting == []
     assert scheduler.running == [session]
     assert session.status == RequestStatus.RUNNING
     assert session.prompt_token_ids == [0] * 6
@@ -506,8 +545,15 @@ def _codec_poll_state(payloads):
     payloads = deque(payloads)
     adapter = object.__new__(OmniChunkTransferAdapter)
     adapter._easymagpie_num_quantizers = 2
-    adapter._easymagpie_chunk_lock = threading.Lock()
+    adapter._receiver_state_lock = threading.RLock()
+    adapter._easymagpie_chunk_lock = adapter._receiver_state_lock
     adapter._finished_load_reqs = set()
+    adapter._waiting_since = {}
+    adapter._pending_ar_prompt_updates = {}
+    adapter.replaced_streaming_prompt_ids = set()
+    adapter._streaming_condition_lengths = {}
+    adapter._streaming_condition_seqs = {}
+    adapter._registered_load_entries = {}
     adapter.get_req_chunk = defaultdict(int)
     adapter.request_ids_mapping = {}
     adapter.model_mode = "generation"
@@ -520,6 +566,7 @@ def _codec_poll_state(payloads):
     adapter.connector = SimpleNamespace(stage_id=1, get=lambda *_args: (payloads.popleft(), 1))
     request = SimpleNamespace(
         request_id="request",
+        external_req_id="request",
         prompt_token_ids=[0, 0, 0],
         _all_token_ids=[0, 0, 0],
         num_computed_tokens=3,
