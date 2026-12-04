@@ -38,7 +38,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 import torch
-from easymagpie_vllm_omni.backbone_patches import patch_mamba_streaming_decode, patch_shared_expert_activation
+from easymagpie_vllm_omni.backbone_patches import (
+    patch_mamba_streaming_decode,
+    patch_moe_routed_scale,
+    patch_shared_expert_activation,
+)
 from easymagpie_vllm_omni.codec.encoder import EasyMagpieCodecEncoder
 from easymagpie_vllm_omni.codec.encoder_config import EasyMagpieCodecEncoderConfig
 from easymagpie_vllm_omni.config import EasyMagpieOmniArch
@@ -202,8 +206,10 @@ class EasyMagpieTTSForConditionalGeneration(
             prefix=maybe_prefix(prefix, "backbone"),
         )
         # NemotronHMoE still leaves its shared MLP at the default ReLU-squared.
-        # Only the routed-scale fix is upstream in 0.32; do not apply it twice.
         patch_shared_expert_activation(self.backbone)
+        # vLLM 0.32 still defers FP16 scaling when shared experts are present;
+        # Nemotron-H needs compensation after the routed and shared outputs add.
+        patch_moe_routed_scale(self.backbone)
         # The streaming-input path keeps extending the prompt, so vLLM's Mamba2
         # metadata builder would classify every single-token decode step as a
         # prefill — breaking the FULL decode cudagraph (stale

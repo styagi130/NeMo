@@ -15,6 +15,7 @@
 """Compatibility fixes for the EasyMagpie backbone on the pinned vLLM 0.32.0."""
 from __future__ import annotations
 
+import torch
 import vllm.v1.attention.backends.mamba_attn as _mamba_attn
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import ReLUSquaredActivation, get_act_fn
@@ -75,4 +76,34 @@ def patch_shared_expert_activation(backbone) -> int:
         shared.act_fn = get_act_fn(activation_name)
         patched += 1
     logger.info("%s shared-expert activation fix installed on %d layers", activation_name, patched)
+    return patched
+
+
+def patch_moe_routed_scale(backbone) -> int:
+    """Restore Nemotron-H's deferred FP16 MoE output scaling.
+
+    With shared experts, vLLM 0.32's MoERunner returns routed + shared / scale
+    in FP16 and expects decoder compensation. Nemotron-H does not provide it.
+    Other dtypes and MoE layers without shared experts are already scaled.
+    """
+    patched = 0
+    for layer in backbone.layers:
+        mixer = getattr(layer, "mixer", None)
+        if mixer is None or mixer.__class__.__name__ != "NemotronHMoE":
+            continue
+        if getattr(mixer, "shared_experts", None) is None:
+            continue
+        scale = float(mixer.routed_scaling_factor)
+        if scale == 1.0 or getattr(mixer, "_easymagpie_routed_scale_patched", False):
+            continue
+
+        def _scale_output(_mod, _inp, out, _scale=scale):
+            if isinstance(out, torch.Tensor) and out.dtype == torch.float16:
+                return out * _scale
+            return out
+
+        mixer.register_forward_hook(_scale_output)
+        mixer._easymagpie_routed_scale_patched = True
+        patched += 1
+    logger.info("FP16 MoE routed-scale fix installed on %d layers", patched)
     return patched

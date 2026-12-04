@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
-from easymagpie_vllm_omni.backbone_patches import patch_shared_expert_activation
+from easymagpie_vllm_omni.backbone_patches import patch_moe_routed_scale, patch_shared_expert_activation
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.models import nemotron_h
@@ -67,7 +67,9 @@ def test_real_moe_constructor_preserves_checkpoint_activation_and_scale(monkeypa
     assert patch_shared_expert_activation(backbone) == 0  # idempotent
     assert mixer.experts.options['routed_scaling_factor'] == 2.5
     assert mixer.experts.options['apply_routed_scale_to_output'] is True
-    assert not mixer._forward_hooks  # no second routed scaling hook
+    assert patch_moe_routed_scale(backbone) == int(shared_count > 0)
+    assert patch_moe_routed_scale(backbone) == 0
+    assert len(mixer._forward_hooks) == int(shared_count > 0)
     if shared_count:
         x = torch.tensor([[-2.0, -1.0, 1.0, 2.0]])
         expected = torch.nn.functional.silu(x) if activation == 'silu' else torch.relu(x).square()

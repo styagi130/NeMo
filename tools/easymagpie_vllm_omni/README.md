@@ -144,10 +144,12 @@ The 0.32 integration selects custom runners through Omni's `model_runner_cls`
 factory, preserves rolling audio context in the pooler payload, binds codec state
 to the raw byte-page allocator, and uses the current weight-mapping, Mamba metadata
 and connector interfaces. Nemotron-H shared experts still need the checkpoint's
-activation applied explicitly; routed-expert output scaling is handled by vLLM
-and must not be applied a second time. The runtime change does not require
-re-exporting existing model artifacts: their recorded exporter version remains
-provenance for the original conversion.
+activation applied explicitly. FP16 MoE layers with shared experts also need
+output scaling compensation: vLLM still defers that scaling to the decoder,
+and Nemotron-H does not supply it. The integration restores this compensation
+without changing BF16/FP32 or layers without shared experts. The runtime change
+does not require re-exporting existing model artifacts: their recorded exporter
+version remains provenance for the original conversion.
 
 Both Dockerfiles pin the same base manifest containing `linux/amd64` and
 `linux/arm64`. A Rust `nemotron-speech` frontend must separately support the 0.32
