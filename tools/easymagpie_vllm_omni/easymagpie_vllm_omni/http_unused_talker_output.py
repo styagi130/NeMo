@@ -93,7 +93,7 @@ def _eligible_pool(ps):
         and (os.getpid(), threading.get_ident()) == (ps.pid, ps.tid)
         and owner.stage_pools[0] is pool
         and pool.output_processor is processor
-        and owner.duplex_control_plane is None
+        and getattr(owner, "duplex_control_plane", None) is None
         and owner._pd_pair is None
         and owner.async_chunk is True
         and owner._stage_receives_async_chunks(1)
@@ -174,13 +174,30 @@ async def _pool_call(pool, replica_id, raw_outputs, iteration_stats=None):
 
 
 def _make(
-    state, new_token_ids, pooling_output, finish_reason, stop_reason, kv_transfer_params=None, routed_experts=None
+    state,
+    new_token_ids,
+    pooling_output,
+    finish_reason,
+    stop_reason,
+    kv_transfer_params=None,
+    ec_transfer_params=None,
+    *,
+    routed_experts=None,
+    error=None,
 ):
     lease = getattr(state, _KEY, None)
     old = type(state).make_request_output
     if type(lease) is not _Lease or lease.issuer is not _ISSUER:
         return old(
-            state, new_token_ids, pooling_output, finish_reason, stop_reason, kv_transfer_params, routed_experts
+            state,
+            new_token_ids,
+            pooling_output,
+            finish_reason,
+            stop_reason,
+            kv_transfer_params,
+            ec_transfer_params,
+            routed_experts=routed_experts,
+            error=error,
         )
     ps = lease.pool_state
     processor = ps.processor_ref()
@@ -202,7 +219,15 @@ def _make(
     ):
         _release(state, 'association_changed')
         return old(
-            state, new_token_ids, pooling_output, finish_reason, stop_reason, kv_transfer_params, routed_experts
+            state,
+            new_token_ids,
+            pooling_output,
+            finish_reason,
+            stop_reason,
+            kv_transfer_params,
+            ec_transfer_params,
+            routed_experts=routed_experts,
+            error=error,
         )
     if (
         not _CLOSED
@@ -228,6 +253,9 @@ def _make(
         and finish_reason is None
         and stop_reason is None
         and kv_transfer_params is None
+        and ec_transfer_params is None
+        and error is None
+        and not state.sampling_mask_chunks
         and routed_experts is None
         and not state.routed_experts_chunks
         and type(state.mm_accumulated) is _BINDINGS['payload_type']
@@ -252,7 +280,17 @@ def _make(
         _COUNTS['omitted_nonterminal'] += 1
         return None
     _COUNTS['original_fallback_rows'] += 1
-    return old(state, new_token_ids, pooling_output, finish_reason, stop_reason, kv_transfer_params, routed_experts)
+    return old(
+        state,
+        new_token_ids,
+        pooling_output,
+        finish_reason,
+        stop_reason,
+        kv_transfer_params,
+        ec_transfer_params,
+        routed_experts=routed_experts,
+        error=error,
+    )
 
 
 def _bind(processor, request, prior):
@@ -444,18 +482,16 @@ def install_http_unused_talker_output():
         try:
             return await original_handle(self, msg)
         except BaseException:
-            # Original StagePool rollback uses the outer ID in this pinned
-            # runtime; a UUID frontend can remain registered on submission
-            # failure. Revoke only our capability; do not change baseline
-            # frontend cleanup or add a request/state mutation here.
-            request = getattr(msg, 'prompt', None)
-            pool = self.stage_pools[0]
-            processor = getattr(pool, '_output_processor', None)
-            state = (
-                processor.request_states.get(getattr(request, 'request_id', None)) if processor is not None else None
-            )
-            if state is not None:
-                _release(state, 'admission_error')
+            # A failed submit can replace the core Request and its internal
+            # ID. Revoke capabilities by their frontend owner, even when the
+            # upstream rollback has already detached that Request.
+            for ps in list(_POOLS.values()):
+                if ps.owner_ref() is self:
+                    for lease in list(ps.leases.values()):
+                        if lease.external_id == msg.request_id:
+                            state = lease.state_ref()
+                            if state is not None:
+                                _release(state, 'admission_error')
             raise
         finally:
             _ADMISSION.reset(token)

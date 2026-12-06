@@ -68,7 +68,7 @@ def _install_terminal_prewarm():
         return
 
     @wraps(original)
-    async def prewarm(self, request_id, stage0_request, request_state):
+    async def prewarm(self, request_id, stage0_request, request_state, *, attach_prewarm_payload=False):
         if (
             self.async_chunk
             and len(self.stage_pools) == 2
@@ -81,8 +81,10 @@ def _install_terminal_prewarm():
             if getattr(config, "model_type", None) == "easymagpie_codec":
                 # The connector delivers the codec's final control. Another
                 # dummy request could recreate state after it has completed.
-                return
-        return await original(self, request_id, stage0_request, request_state)
+                return True
+        return await original(
+            self, request_id, stage0_request, request_state, attach_prewarm_payload=attach_prewarm_payload
+        )
 
     prewarm._easymagpie_terminal_prewarm = True
     Orchestrator._prewarm_async_chunk_stages = prewarm

@@ -165,6 +165,7 @@ def test_real_allocator_failure_preempts_and_releases(fenced, monkeypatch):
 
 def test_cancel_one_owner_preserves_other_four_opportunities(fenced):
     fenced.max_num_scheduled_tokens = 256
+    fenced.scheduler_config.max_num_batched_tokens = 256
     for name in ['a', 'b']:
         add_request(fenced, name, 71)
     complete(fenced, fenced.schedule())
@@ -179,6 +180,7 @@ def test_cancel_one_owner_preserves_other_four_opportunities(fenced):
 
 def test_multiple_new_owners_share_one_bounded_budget(fenced):
     fenced.max_num_scheduled_tokens = 256
+    fenced.scheduler_config.max_num_batched_tokens = 256
     for n in ("a", "b", "c"):
         add_request(fenced, n, 71)
     out = fenced.schedule()

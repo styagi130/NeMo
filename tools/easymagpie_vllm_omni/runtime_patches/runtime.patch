@@ -1,9 +1,9 @@
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -422,6 +422,14 @@
-         end = min((s for s in stops if start < s < end), default=end)
-         return max(end - start, 0)
+@@ -588,6 +588,14 @@
+             num_new_tokens -= self.num_prefill_lookahead - remaining
+         return max(num_new_tokens, 0)
  
 +    _easymagpie_phase_hooks_version = 1
 +
@@ -16,7 +16,7 @@ diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
      def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
          self.current_step += 1
          # NOTE(woosuk) on the scheduling algorithm:
-@@ -470,6 +478,10 @@
+@@ -658,6 +666,10 @@
          req_index = 0
          while req_index < len(self.running) and token_budget > 0:
              request = self.running[req_index]
@@ -24,44 +24,42 @@ diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
 +            if not self._is_running_request_eligible(request):
 +                req_index += 1
 +                continue
+             if input_budget <= draft_slots:
+                 break
  
-             if (
-                 request.num_output_placeholders > 0
-@@ -663,7 +675,11 @@
+@@ -897,7 +909,11 @@
              assert len(scheduled_loras) <= self.lora_config.max_loras
  
          # Next, schedule the WAITING requests.
--        if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
 +        if (
 +            not preempted_reqs
-+            and self._pause_state == PauseState.UNPAUSED
++            and self._pause_state != PauseState.PAUSED_ALL
 +            and self._can_schedule_waiting_requests()
 +        ):
-             step_skipped_waiting = create_request_queue(self.policy)
+             step_skipped_waiting: deque[Request] = deque()
+             step_skipped_kv_holding: deque[Request] = deque()
  
-             while (self.waiting or self.skipped_waiting) and token_budget > 0:
-diff --git a/vllm_omni/worker/gpu_model_runner.py b/vllm_omni/worker/gpu_model_runner.py
---- a/vllm_omni/worker/gpu_model_runner.py
-+++ b/vllm_omni/worker/gpu_model_runner.py
-@@ -1690,6 +1690,14 @@
-             preprocess_device = preprocess_input_ids.device
-             self._maybe_run_batch_preprocess(self.input_batch.req_ids, preprocess_device)
+diff --git a/vllm_omni/diffusion/utils/media_utils.py b/vllm_omni/diffusion/utils/media_utils.py
+--- a/vllm_omni/diffusion/utils/media_utils.py
++++ b/vllm_omni/diffusion/utils/media_utils.py
+@@ -11,9 +11,11 @@
+ from fractions import Fraction
+ from typing import Any, NamedTuple, cast
  
-+            # Optional complete-batch preprocessing after all generic metadata,
-+            # connector, position and input-buffer setup has already happened.
-+            complete_batch = getattr(self, "_try_complete_decode_preprocess", None)
-+            if callable(complete_batch) and complete_batch(
-+                preprocess_input_ids, inputs_embeds, num_scheduled_tokens_np
-+            ):
-+                return (input_ids, inputs_embeds, positions, intermediate_tensors, model_kwargs, ec_connector_output)
+-import av
++from vllm.utils.import_utils import LazyLoader
+ import numpy as np
+ from vllm.logger import init_logger
 +
-             # Overlay custom prompt_embeds per request for the prompt portion;
-             # collect additional_information (tensor/list) for prefill portion only
-             decode_req_ids = []
++av = LazyLoader("av", globals(), "av")
+ 
+ logger = init_logger(__name__)
+ 
 diff --git a/vllm_omni/worker/gpu_ar_model_runner.py b/vllm_omni/worker/gpu_ar_model_runner.py
 --- a/vllm_omni/worker/gpu_ar_model_runner.py
 +++ b/vllm_omni/worker/gpu_ar_model_runner.py
-@@ -126,6 +126,7 @@
+@@ -173,6 +173,7 @@
      *,
      copy_stream: torch.cuda.Stream,
      pin_memory: bool,
@@ -69,7 +67,7 @@ diff --git a/vllm_omni/worker/gpu_ar_model_runner.py b/vllm_omni/worker/gpu_ar_m
  ) -> _AsyncCPUPayloadSnapshot:
      cuda_sources: list[torch.Tensor] = []
      cloned = _clone_cuda_tensor_payload(value, cuda_sources)
-@@ -133,7 +134,7 @@
+@@ -180,7 +181,7 @@
          return _AsyncCPUPayloadSnapshot(cloned, None, cuda_sources)
  
      source_stream = torch.cuda.current_stream()
@@ -78,7 +76,7 @@ diff --git a/vllm_omni/worker/gpu_ar_model_runner.py b/vllm_omni/worker/gpu_ar_m
      with torch.cuda.stream(copy_stream):
          copy_stream.wait_stream(source_stream)
          cpu_payload = _copy_tensor_payload_to_cpu(cloned, pin_memory)
-@@ -1664,6 +1665,7 @@
+@@ -1831,6 +1832,7 @@
                  # on the 17.5k-token Thinker prefill). Resolve pinning from the
                  # platform helper so the copy is a true async cudaMemcpyAsync.
                  pin_memory=is_pin_memory_available(),
@@ -86,3 +84,20 @@ diff --git a/vllm_omni/worker/gpu_ar_model_runner.py b/vllm_omni/worker/gpu_ar_m
              )
  
          payload = async_payload_snapshot.payload
+diff --git a/vllm_omni/worker/gpu_model_runner.py b/vllm_omni/worker/gpu_model_runner.py
+--- a/vllm_omni/worker/gpu_model_runner.py
++++ b/vllm_omni/worker/gpu_model_runner.py
+@@ -1944,6 +1944,13 @@
+                 req_ids, preprocess_device, preprocess_input_ids, inputs_embeds, num_scheduled_tokens_np
+             )
+ 
++            # TTS may complete the entire decode batch after generic setup.
++            complete_batch = getattr(self, "_try_complete_decode_preprocess", None)
++            if callable(complete_batch) and complete_batch(
++                preprocess_input_ids, inputs_embeds, num_scheduled_tokens_np
++            ):
++                return (input_ids, inputs_embeds, positions, intermediate_tensors, model_kwargs, ec_connector_output)
++
+             # Overlay custom prompt_embeds per request for the prompt portion;
+             # collect additional_information (tensor/list) for prefill portion only
+             decode_req_ids: list[str] = []

@@ -108,16 +108,17 @@ def _load_bundle():
     manifest = json.loads((BUNDLE / 'manifest.json').read_text())
     if manifest.get('schema_version') != 1 or manifest.get('patch') != 'runtime.patch':
         raise PatchError('Unsupported runtime patch manifest.')
-    if manifest.get('distributions') != {'vllm': '0.26.0', 'vllm-omni': '0.26.0'}:
+    if manifest.get('distributions') != {'vllm': '0.32.0', 'vllm-omni': '0.32.0'}:
         raise PatchError('Unsupported runtime distribution versions in manifest.')
     files = manifest.get('files', [])
     expected = {
         'vllm/v1/core/sched/scheduler.py': 'vllm',
         'vllm_omni/worker/gpu_model_runner.py': 'vllm-omni',
         'vllm_omni/worker/gpu_ar_model_runner.py': 'vllm-omni',
+        'vllm_omni/diffusion/utils/media_utils.py': 'vllm-omni',
     }
     if len(files) != len(expected) or {row['path']: row['distribution'] for row in files} != expected:
-        raise PatchError('Manifest must describe exactly the three validated runtime files.')
+        raise PatchError('Manifest must describe exactly the four validated runtime files.')
     for row in files:
         for key in ('original_sha256', 'patched_sha256'):
             if not re.fullmatch(r'[0-9a-f]{64}', row[key]):

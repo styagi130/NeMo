@@ -97,7 +97,9 @@ def test_runner_prepares_only_completed_prompt_single_token_rows_after_reorderin
     runner.model_intermediate_buffer = {key: {"decode_offset": i} for i, key in enumerate(keys)}
     runner.requests = {key: SimpleNamespace(prompt_token_ids=[0] * 4) for key in keys}
     runner.input_batch = SimpleNamespace(num_computed_tokens_cpu=np.array([0, 4, 4, 3]))
-    runner._maybe_run_batch_preprocess(list(keys), torch.device("cpu"))
+    runner._maybe_run_batch_preprocess(
+        list(keys), torch.device("cpu"), None, None, runner._omni_num_scheduled_tokens_np
+    )
     assert observed == [([(4, {"decode_offset": 1}), (5, {"decode_offset": 2})], torch.device("cpu"))]
 
 

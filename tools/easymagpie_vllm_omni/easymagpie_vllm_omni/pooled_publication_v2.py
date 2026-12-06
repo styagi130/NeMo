@@ -232,6 +232,9 @@ class BatchedReadyPublisher:
         if not commit.get('ramp_advanced'):
             adapter.ramp_chunk_count[rid] += 1
             commit['ramp_advanced'] = True
+        if not commit.get('sender_acknowledged'):
+            controller.acknowledge_send(task)
+            commit['sender_acknowledged'] = True
         if task['is_finished']:
             if not commit.get('cleaned'):
                 adapter.cleanup(request.request_id, rid)
@@ -256,8 +259,11 @@ class BatchedReadyPublisher:
                     self.counts['bookkeeping_retries_completed'] += 1
                     continue
                 task, state = record['task'], record['state']
-                if self._failed(task['request']) and not (task['is_finished'] or task['is_segment_finished']):
+                if not self.controller.sender_task_active(task) or (
+                    self._failed(task['request']) and not (task['is_finished'] or task['is_segment_finished'])
+                ):
                     self.controller._release(state)
+                    self.controller.discard_send(task)
                     self.controller.consumer['cancelled_ready_chunks'] += 1
                     self.policy.complete(record, False)
                     continue
@@ -289,6 +295,8 @@ class BatchedReadyPublisher:
             if 'error' in result:
                 self._error(record, result['error'], 'transport_partial')
             elif result.get('cancelled'):
+                self.controller._release(record['state'])
+                self.controller.discard_send(record['task'])
                 self.policy.complete(record, False)
                 self.counts['cancelled_publications'] += 1
             else:

@@ -42,11 +42,15 @@ def scheduler(monkeypatch, request, tmp_path):
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     config.model_config = SimpleNamespace(
         is_encoder_decoder=False,
+        uses_mrope=False,
+        multimodal_config=None,
+        supports_multimodal_inputs=False,
+        return_sampling_mask=False,
         max_model_len=256,
         is_diffusion=False,
         enable_return_routed_experts=False,
         stage_id=0,
-        runner_type="pooling",
+        runner_type="generate",
     )
     config.cache_config.num_gpu_blocks = 512
     config.cache_config.enable_prefix_caching = False
@@ -72,6 +76,7 @@ def scheduler(monkeypatch, request, tmp_path):
     instance.phase_admission_throttled = False
     instance.phase_admission_counts = Counter()
     instance.pp_size = 1
+    instance.decode_stagger = 1
     instance._spec_token_placeholders = []
     instance.chunk_transfer_adapter = None
     instance.input_coordinator = None
@@ -120,7 +125,7 @@ def add_request(scheduler, request_id, prompt=8, skipped=False):
     request = Request(request_id, list(range(prompt)), SamplingParams(max_tokens=32), None)
     request.external_req_id = request_id
     scheduler.requests[request_id] = request
-    queue = scheduler.skipped_waiting if skipped else scheduler.waiting
+    queue = scheduler.kv_holding_waiting if skipped else scheduler.waiting
     queue.add_request(request)
     return request
 
@@ -145,7 +150,7 @@ def test_prefill_then_decode_excludes_both_waiting_queues(scheduler):
     add_request(scheduler, "skipped", skipped=True)
     decoded = scheduler.schedule()
     assert decoded.num_scheduled_tokens == {"first": 1}
-    assert len(scheduler.waiting) == 1 and len(scheduler.skipped_waiting) == 1
+    assert len(scheduler.waiting) == 1 and len(scheduler.kv_holding_waiting) == 1
     complete(scheduler, decoded)
     admitted = scheduler.schedule()
     assert admitted.num_scheduled_tokens == {"skipped": 8, "second": 8}
@@ -273,6 +278,7 @@ def test_cancel_frees_actual_allocator_and_keeps_waiting_order(scheduler):
 
 def test_live_capacity128_has_no_hidden_clamp(scheduler):
     scheduler.max_num_running_reqs = 128
+    scheduler.max_num_active_reqs = 128
     scheduler.max_num_scheduled_tokens = 256
     for index in range(129):
         add_request(scheduler, f"request-{index}", 1)

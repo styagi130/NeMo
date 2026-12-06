@@ -27,6 +27,12 @@ fresh, pre-drawn Gumbel noise, and vLLM selects the CUDA graph mode. Changing th
 projection shapes can change floating-point results and sampled codes. The codec
 runs in FP32 in the default and C128 profiles; the opt-in C256 profile uses FP16.
 
+Conversion preserves the checkpoint's `local_transformer_order`. RC5 frame-major
+checkpoints predict every codebook for one frame before advancing to the next
+frame in the stack. The sampled codes keep the same codebook-major layout used
+by the backbone and codec. Checkpoints without this field retain the original
+`codebook_major` order; reconvert RC5 checkpoints with the updated converter.
+
 The EasyMagpie runner batches resident decode feedback and text metadata after
 assigning request rows. Startup delays, phoneme EOS, streamed text offsets and
 request-owned feedback retain their existing semantics. Partial or nonresident
@@ -60,7 +66,7 @@ PYTHONPATH="$PWD" python tools/easymagpie_vllm_omni/scripts/convert_to_vllm.py \
 
 ### Setup the serving environment
 
-Serving needs a GPU, matching **vLLM 0.26.0 / vLLM-Omni 0.26.0** versions, and this package.
+Serving needs a GPU, **vLLM 0.32.0 / vLLM-Omni 0.32.0 / PyTorch 2.13.0**, and this package.
 It does not need NeMo after conversion:
 
 ```bash
@@ -122,15 +128,35 @@ python scripts/apply_runtime_patches.py
 bash scripts/run_optimized_server.sh /absolute/path/to/converted_model 8091
 ```
 
-The installer requires vLLM **0.26.0** and vLLM-Omni **0.26.0** and verifies the
+The installer requires vLLM **0.32.0** and vLLM-Omni **0.32.0** and verifies the
 exact upstream file hashes before changing files. Reapplying a fully installed
 patch is a no-op; incompatible or partially patched runtimes are rejected. The
 optimized launcher verifies installation and does not modify the runtime at startup.
-When upgrading a runtime that has only the earlier two hooks installed, rebuild
-the serving image or reinstall the pinned vLLM/vLLM-Omni packages before applying
-the current three-hook bundle. The installer deliberately rejects mixed patch states.
+When upgrading from 0.26 or an older hook bundle, rebuild the serving image or
+reinstall the pinned vLLM/vLLM-Omni packages before applying the current bundle.
+It covers complete-batch preprocessing, scheduler admission, opt-in blocking
+snapshot events and lazy video imports across four upstream files. The installer
+deliberately rejects mixed patch states.
 Install from the checkout when using these scripts; the runtime patch and deployment
 files are repository assets, not Python wheel package data.
+
+The 0.32 integration selects custom runners through Omni's `model_runner_cls`
+factory, preserves rolling audio context in the pooler payload, binds codec state
+to the raw byte-page allocator, and uses the current weight-mapping, Mamba metadata
+and connector interfaces. Nemotron-H shared experts still need the checkpoint's
+activation applied explicitly. FP16 MoE layers with shared experts also need
+output scaling compensation: vLLM still defers that scaling to the decoder,
+and Nemotron-H does not supply it. The integration restores this compensation
+without changing BF16/FP32 or layers without shared experts. The runtime change
+does not require re-exporting existing model artifacts: their recorded exporter
+version remains provenance for the original conversion.
+
+Both Dockerfiles pin the same base manifest containing `linux/amd64` and
+`linux/arm64`. A Rust `nemotron-speech` frontend must separately support the 0.32
+engine wire format; updating this Python package does not update that frontend.
+Run the [CPU regressions](tests/README.md), then validate audio, incremental input
+and performance on the target GPU before deploying an upgraded runtime. The
+historical measurements below were collected before this runtime upgrade.
 
 The profile sets both engine capacities to **128**, FP32 codec parameters and SSM
 state, FP16 talker parameters with deliberate FP32 exceptions, and chunk sizes
@@ -423,3 +449,45 @@ server finish reasons/token counts to identify truncations before using these nu
 for quality or complete-utterance comparisons. Verify small/large caps at the backend
 and first PCM arrival before generation completion; several network chunks alone do
 not establish generation-time streaming. Client concurrency is not engine batch capacity.
+
+
+## Rolling speaker context
+
+The first request uses its complete saved context tensor unchanged. At acoustic
+EOS, the existing model and runner return `model_outputs.rolling_context` for the
+next fresh request. No speaker encoder runs for continuation, and generated PCM
+is never re-encoded.
+
+For audio-bearing originals, combine an unchanged saved-reference prefix with
+direct embeddings of the preceding request's last valid codes: up to 125 raw
+frames (five seconds at 25 fps), within a nominal ten-second budget. Short tails
+use more reference rows, capped by the available saved payload; empty tails keep
+the full saved tensor. Stacked reference rows round up to whole rows (40 ms extra
+for a five-second prefix at factor two). Slicing encoded rows is not equivalent
+to cropping the original waveform.
+
+For text-only originals, continuations use `[task | generated audio | original
+context text]`. Keep original style text and voice identity throughout. Exclude
+generation EOS and later frames in every codebook; apply native context BOS/EOS
+and stacking, omitting the duplicate generated BOS when joining reference rows.
+
+Export schema-5 metadata from existing tensors and converted codec metadata:
+
+```bash
+python -m easymagpie_vllm_omni.export_rolling_context --contexts contexts.json \
+  --output converted_model --context-audio-duration 10 --context-tail-tokens 125
+```
+
+Older schemas require rebuilding. Export needs no NeMo model, reference recording,
+encoder weights or raw-code reserve. Original tensors load once at initialization.
+
+Supply `context_tail_tokens`, `rolling_voice` and `rolling_request_key`; feed the
+returned tensor as the next request's `speaker_embedding`, using its actual
+prefill length. Only the immediately preceding request contributes generated
+codes. Disable prefix caching. Dynamic tensors bypass the static prefill cache
+and raw-audio encoder; rolling exports use per-request feedback collection while
+retaining owned snapshots. Existing raw-reference and multiturn paths remain.
+
+Audio temperature updates a stable GPU tensor before graph replay (default
+`0.7`); batched requests must share it. Graph-captured `top_k` remains fixed.
+Codec transfer uses captured completion flags to preserve asynchronous tails.

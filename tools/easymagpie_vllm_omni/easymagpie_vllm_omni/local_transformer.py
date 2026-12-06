@@ -223,6 +223,7 @@ class EasyMagpieCodeLoop(nn.Module):
         super().__init__()
         arch = EasyMagpieOmniArch.from_hf_config(vllm_config.model_config.hf_config)
         self.num_codebooks = arch.num_stacked_codebooks
+        self.channel_order = arch.local_transformer_channel_order
         self.lt_hidden = arch.local_transformer_hidden_dim
         self.top_k = min(_DEFAULT_TOP_K, arch.num_all_tokens_per_codebook)
         # Set by :meth:`bind_predictor`; held in a tuple so nn.Module does not
@@ -257,17 +258,19 @@ class EasyMagpieCodeLoop(nn.Module):
         cache = cp.local_transformer.allocate_frame_cache(current, n)
 
         forbidden = cp.forbidden_mask
-        codes: list[torch.Tensor] = []
-        for k in range(n):
-            hidden = cp.local_transformer.forward_step(current, cache, k)
+        # Cache positions follow prediction order; heads, noise, and returned
+        # codes retain the canonical codebook-major channel layout.
+        codes: list[torch.Tensor | None] = [None] * n
+        for position, k in enumerate(self.channel_order):
+            hidden = cp.local_transformer.forward_step(current, cache, position)
             row = cp.local_transformer_audio_out_projection(hidden[:, 0, :])
             logits = cp.local_transformer_out_projections[k](row)
             logits = logits.masked_fill(forbidden, float("-inf")) / temperature
             vals, idxs = torch.topk(logits, self.top_k, dim=-1)
             picked = (vals + gumbel_noise[:, k, :]).argmax(dim=-1, keepdim=True)
             code_k = idxs.gather(-1, picked).squeeze(-1)
-            codes.append(code_k)
-            if k + 1 < n:
+            codes[k] = code_k
+            if position + 1 < n:
                 emb = cp.audio_in_projection(cp.audio_embeddings[k](code_k))
                 current = cp.local_transformer_in_projection(emb).unsqueeze(1)
         return torch.stack(codes, dim=1)
@@ -330,7 +333,7 @@ class EasyMagpieCodePredictor(nn.Module):
         # is captured into the compiled loop graph (see ``EasyMagpieCodeLoop``),
         # so per-request ``top_k`` changes are not honored once captured;
         # per-request ``temperature`` is, since it is fed as a runtime tensor.
-        self.temperature: float = 0.7
+        self._temperature: float = 0.7
         self.top_k: int = _DEFAULT_TOP_K
         self.lt_hidden = lt_hidden
         self._sample_top_k = min(self.top_k, self.num_tokens_per_codebook)
@@ -349,7 +352,21 @@ class EasyMagpieCodePredictor(nn.Module):
         # Gumbel noise drawn eagerly each frame and injected into the graph; fp32
         # so the small ``-log(-log(u))`` values don't underflow in fp16.
         self._gumbel_buf = torch.zeros(max_num_tokens, self.num_codebooks, self._sample_top_k, dtype=torch.float32)
-        self._temperature_buf = torch.zeros(1, dtype=torch.float32)
+        self._temperature_buf = torch.full((1,), self._temperature, dtype=torch.float32)
+
+    @property
+    def temperature(self) -> float:
+        """Requested audio temperature, applied by the host before graph replay."""
+        return self._temperature
+
+    @temperature.setter
+    @torch.no_grad()
+    def temperature(self, value: float) -> None:
+        # Called by the outer model's host-side preprocess hook. Keep the graph
+        # input address stable and never refill it inside a captured forward:
+        # that would replay a fill with the capture-time Python scalar.
+        self._temperature = float(value)
+        self._temperature_buf.fill_(max(self._temperature, _MIN_SAMPLING_TEMPERATURE))
 
     @torch.no_grad()
     def init_forbidden_mask(self) -> None:
@@ -414,7 +431,6 @@ class EasyMagpieCodePredictor(nn.Module):
         noise.uniform_(1e-20, 1.0 - 1e-20)
         noise.log_().neg_().log_().neg_()
 
-        self._temperature_buf.fill_(max(float(self.temperature), _MIN_SAMPLING_TEMPERATURE))
         # Respect vLLM's graph dispatcher. Forcing FULL here bypasses the
         # PIECEWISE wrapper that captures this unsplit dense subgraph.
         return self._code_loop(in_buf, noise, self._temperature_buf)

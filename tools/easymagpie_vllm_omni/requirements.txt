@@ -4,6 +4,7 @@ PyYAML>=6.0
 safetensors>=0.8.0
 soundfile>=0.13.1
 tokenizers
+torch==2.13.0
 transformers>=5.5.3
-vllm==0.26.0  # vLLM and vLLM-Omni must use the same major/minor version.
-vllm-omni==0.26.0  # vLLM and vLLM-Omni must use the same major/minor version.
+vllm==0.32.0  # Runtime hooks require this exact vLLM/vLLM-Omni pair.
+vllm-omni==0.32.0

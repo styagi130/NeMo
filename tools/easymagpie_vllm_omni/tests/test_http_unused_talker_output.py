@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import threading
 import weakref
 from collections import Counter
 from types import MethodType
@@ -95,17 +96,25 @@ class World:
         e.stage_pools = o.stage_pools
         e.default_sampling_params_list = self.params()
         e.supported_tasks = ('generate',)
-        e._scope_stage0_multimodal_cache_to_replica = lambda *a: 0
+        e._scope_stage0_multimodal_cache_to_replica = lambda request_id, prompt: (0, prompt)
         p = object.__new__(InputProcessor)
-        p._validate_params = lambda *a: None
+        p._validate_params = lambda *a: False
         p._validate_lora = lambda *a: None
         p._validate_model_inputs = lambda *a: None
         p.vllm_config = NS(
-            parallel_config=NS(data_parallel_size=1, data_parallel_size_local=1, local_engines_only=True)
+            watermark_config=None,
+            parallel_config=NS(data_parallel_size=1, data_parallel_size_local=1, local_engines_only=True),
         )
-        p.model_config = NS(max_model_len=4096)
+        p.model_config = NS(max_model_len=4096, is_encoder_decoder=False)
         p.generation_config_fields = {}
-        p.renderer = NS(tokenizer=None, get_eos_token_id=lambda: 1)
+        p.renderer = NS(
+            tokenizer=None,
+            get_eos_token_id=lambda: 1,
+            default_cmpl_tok_params=NS(with_kwargs=lambda **kw: None),
+            render_cmpl=lambda prompts, params: [
+                {'type': 'token', 'prompt_token_ids': list(prompt['prompt_token_ids'])} for prompt in prompts
+            ],
+        )
         p.input_preprocessor = NS(
             preprocess=lambda prompt, **kw: {'type': 'token', 'prompt_token_ids': list(prompt['prompt_token_ids'])}
         )
@@ -130,6 +139,12 @@ class World:
 
         pool = object.__new__(StagePool)
         pool.stage_id = stage
+        pool.collect_stage_metrics = True
+        pool._has_chunk_transfer_adapter = False
+        pool._stage_failure_lock = threading.Lock()
+        pool.consecutive_stage_failures = 0
+        pool.circuit_open = False
+        pool.circuit_message = ""
         pool._replica_metrics = [_ReplicaMetrics()]
 
         async def send(request, **kw):

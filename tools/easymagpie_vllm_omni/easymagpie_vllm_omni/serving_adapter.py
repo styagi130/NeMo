@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""``/v1/audio/speech`` support for EasyMagpieTTS on vLLM-Omni 0.26."""
+"""``/v1/audio/speech`` support for EasyMagpieTTS on vLLM-Omni 0.32."""
 from __future__ import annotations
 
 import json
@@ -58,13 +58,17 @@ class EasyMagpieStreamingSpec:
 
 def _build_adapter_cls() -> type:
     """Define the adapter class lazily (needs vllm_omni imported first)."""
-    from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest
+    from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, apply_max_new_tokens
 
     class EasyMagpieTTSAdapter(ARTTSAdapter):
         """Build speaker-conditioned prompts for ``/v1/audio/speech`` requests."""
 
         name = MODEL_TYPE
         stage_keys = frozenset({_TALKER_STAGE})
+        model_archs = frozenset({_TALKER_ARCH})
+
+        def apply_sampling_overrides(self, sampling_params_list, request, prompt=None, request_id=None):
+            return apply_max_new_tokens(sampling_params_list, request)
 
         def __init__(self, ctx: Any) -> None:
             super().__init__(ctx)
@@ -262,32 +266,6 @@ def _register_adapter() -> None:
     tts_adapters.register_tts_adapter(_build_adapter_cls())
 
 
-def _patch_detection() -> None:
-    from vllm_omni.entrypoints.openai import serving_speech as ss
-
-    ss._TTS_MODEL_STAGES.add(_TALKER_STAGE)
-    # Let upstream apply request-local max_new_tokens to Stage 0 sampling.
-    ss._SAMPLING_MAX_TOKENS_TTS_MODEL_TYPES.add(MODEL_TYPE)
-
-    detect = ss.OmniOpenAIServingSpeech._detect_tts_model_type
-    if getattr(detect, "_easymagpie_patched", False):
-        return
-    _orig_detect = detect
-
-    def _detect_tts_model_type(self):
-        stage = getattr(self, "_tts_stage", None)
-        if stage is not None:
-            engine_args = getattr(stage, "engine_args", None)
-            model_stage = getattr(engine_args, "model_stage", None)
-            model_arch = getattr(engine_args, "model_arch", None)
-            if model_stage == _TALKER_STAGE or model_arch == _TALKER_ARCH:
-                return MODEL_TYPE
-        return _orig_detect(self)
-
-    _detect_tts_model_type._easymagpie_patched = True
-    ss.OmniOpenAIServingSpeech._detect_tts_model_type = _detect_tts_model_type
-
-
 def _patch_streaming_handler() -> None:
     """Select the EasyMagpie-aware handler when API state is initialized."""
     from easymagpie_vllm_omni.serving_stream import EasyMagpieStreamingSpeechHandler
@@ -306,7 +284,6 @@ def apply_serving_patches(force: bool = False) -> None:
 
     install_eager_admission()  # Validate opt-in runtime requirements before the catch-all.
     try:
-        _patch_detection()
         _register_adapter()
         _patch_streaming_handler()
         logger.info(

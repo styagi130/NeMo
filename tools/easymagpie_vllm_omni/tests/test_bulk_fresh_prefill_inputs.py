@@ -105,6 +105,8 @@ def make_model(tmp_path, dtype=torch.float16, *, deployed=False):
     speaker_rows = 65 if deployed else 64
     speaker = (torch.arange(speaker_rows * 8, dtype=torch.float32).reshape(speaker_rows, 8) - 256) / 100
     torch.save(speaker, directory / "eng.pt")
+    model._speaker_embedding_buffers = {}
+    model._preload_known_speaker_embeddings()
     with torch.no_grad():
         layers = [
             layer
@@ -152,7 +154,7 @@ def empty_runner(model):
     runner.supports_mm_inputs = False
     runner.enable_prompt_embeds = False
     runner.speculative_config = None
-    runner.model_config = SimpleNamespace(is_encoder_decoder=False, async_chunk=True)
+    runner.model_config = SimpleNamespace(is_encoder_decoder=False, uses_mrope=False, async_chunk=True)
     runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
     runner.vllm_config = SimpleNamespace(model_config=runner.model_config, parallel_config=runner.parallel_config)
     runner.uses_mrope = False

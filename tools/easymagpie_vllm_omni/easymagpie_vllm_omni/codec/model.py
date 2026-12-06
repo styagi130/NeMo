@@ -28,7 +28,7 @@ from easymagpie_vllm_omni.codec.packed import PackedEasyMagpieCodec
 from easymagpie_vllm_omni.watermark import AudioChunk, DisabledAudioWatermarker, create_audio_watermarker
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
-from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 
 
@@ -364,5 +364,10 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
         raise TypeError(f"unexpected EasyMagpie codec output: {type(model_outputs)}")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        mapped = ((f"codec.{name}" if name.startswith("audio_decoder.") else name, tensor) for name, tensor in weights)
-        return AutoWeightsLoader(self, skip_prefixes=["codec.dequantizer."]).load_weights(mapped)
+        mapper = WeightsMapper(
+            orig_to_new_prefix={
+                "audio_decoder.": "codec.audio_decoder.",
+                "codec.dequantizer.": None,
+            }
+        )
+        return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
